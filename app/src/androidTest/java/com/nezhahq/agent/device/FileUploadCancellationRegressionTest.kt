@@ -45,7 +45,7 @@ class FileUploadCancellationRegressionTest {
                 try { for (frame in input) send(frame) }
                 finally { reader.cancel(); streamClosed.complete(Unit) }
             }
-        }, null)
+        })
         val running = launch(Dispatchers.IO) { manager.run() }
         try {
             withTimeout(10_000) { handshake.await() }

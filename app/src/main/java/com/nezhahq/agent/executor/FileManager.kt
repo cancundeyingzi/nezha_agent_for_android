@@ -2,9 +2,6 @@ package com.nezhahq.agent.executor
 
 import android.content.Context
 import com.nezhahq.agent.util.Logger
-import com.nezhahq.agent.util.RootShell
-import com.nezhahq.agent.util.ShellCommandResult
-import com.nezhahq.agent.util.shellEscape
 import com.google.protobuf.ByteString
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -14,7 +11,7 @@ import proto.Nezha
 import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -22,15 +19,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Nezha 文件管理器（TaskType 11）。
+ *
+ * 本类只负责 IOStream 上的协议状态机；字节从哪里读（[DownloadFileSource]）、
+ * 上传内容如何落到目标路径（[UploadTargetWriter]）、高权限 Shell 是否可用
+ * （[PrivilegedFileShell]）都由协作者决定。
  */
 class FileManager internal constructor(
     private val context: Context,
     private val streamId: String,
     private val openIoStream: (Flow<Nezha.IOStreamData>) -> Flow<Nezha.IOStreamData>,
-    private val downloadSourceOverride: DownloadFileSource?,
-    private val privilegedAuthorized: () -> Boolean = RootShell::isAuthorized,
-    private val executePrivileged: suspend (String, Long) -> ShellCommandResult = RootShell::executeIsolatedResult,
-    private val copyFile: (File, File) -> Unit = { source, target -> source.copyTo(target, overwrite = true); Unit }
+    private val shell: PrivilegedFileShell = RootFileShell(context),
+    private val downloads: DownloadFileSource = ShellDownloadSource(shell),
+    private val uploads: UploadTargetWriter = UploadTargetWriter(shell)
 ) {
     constructor(
         context: Context,
@@ -39,8 +39,7 @@ class FileManager internal constructor(
     ) : this(
         context = context,
         streamId = streamId,
-        openIoStream = { requests -> stub.iOStream(requests) },
-        downloadSourceOverride = null
+        openIoStream = { requests -> stub.iOStream(requests) }
     )
 
     private companion object {
@@ -68,15 +67,22 @@ class FileManager internal constructor(
     private val outputChannel = Channel<Nezha.IOStreamData>(OUTPUT_BUFFER_CAPACITY)
     private val closed = AtomicBoolean(false)
 
-    private sealed interface UploadState {
-        data object Idle : UploadState
-        data class Active(val session: UploadSession) : UploadState
-        // The protocol has no frame marker separating residual content from a new opcode. A
-        // failed upload therefore drains this stream permanently; recovery requires a new session.
-        data object Aborted : UploadState
+    private sealed interface SessionState {
+        data object Idle : SessionState
+        data class Uploading(val session: UploadSession) : SessionState
+
+        /**
+         * Every later inbound frame is discarded; recovery requires a new session.
+         *
+         * The protocol has no frame boundary that either side can resynchronize on. After a failed
+         * upload the dashboard keeps pushing file content, which must not be read as opcodes. After
+         * a download fails past its header the dashboard stays in its "receiving file" state, so
+         * anything further this side sent would be appended to that file.
+         */
+        data object Aborted : SessionState
     }
 
-    @Volatile private var uploadState: UploadState = UploadState.Idle
+    @Volatile private var sessionState: SessionState = SessionState.Idle
 
     suspend fun run() {
         try {
@@ -94,13 +100,13 @@ class FileManager internal constructor(
                     val bytes = ioData.data.toByteArray()
                     if (bytes.isEmpty()) return@collect
 
-                    when (val state = uploadState) {
-                        is UploadState.Active -> {
+                    when (val state = sessionState) {
+                        is SessionState.Uploading -> {
                             handleUploadChunk(state.session, bytes)
                             return@collect
                         }
-                        UploadState.Aborted -> return@collect
-                        UploadState.Idle -> Unit
+                        SessionState.Aborted -> return@collect
+                        SessionState.Idle -> Unit
                     }
 
                     when (bytes[0].toInt() and 0xFF) {
@@ -116,7 +122,7 @@ class FileManager internal constructor(
                         }
                         0x02 -> {
                             if (bytes.size < UPLOAD_MIN_REQUEST_BYTES) {
-                                abortUploadSession()
+                                abortSession()
                                 sendError("上传请求数据无效（数据长度不足 9 字节）；请重新打开文件管理会话")
                                 return@collect
                             }
@@ -131,7 +137,7 @@ class FileManager internal constructor(
                             Logger.i("FileUpload: 收到上传请求")
 
                             // 建会话失败也必须进入排空状态：面板不等 ack 就把整个文件推进了
-                            // gRPC 缓冲区，而此刻 uploadState 还是 Idle。若停留在 Idle，后续每
+                            // gRPC 缓冲区，而此刻 sessionState 还是 Idle。若停留在 Idle，后续每
                             // 一块文件内容都会按操作码解释——首字节命中 0x00/0x01/0x02 的概率约
                             // 1.2%，几千块下来就是几十次以二进制垃圾为路径的列目录/下载/建会话。
                             // 超过 100 MiB 的上传（UploadSession.validateDeclaredSize 拒绝）正是
@@ -139,14 +145,14 @@ class FileManager internal constructor(
                             val session = try {
                                 beginUpload(targetPath, fileSize)
                             } catch (e: IllegalArgumentException) {
-                                abortUploadSession()
+                                abortSession()
                                 Logger.e("FileUpload: 上传请求被拒绝 (Error=${e.javaClass.simpleName})")
                                 sendError("${e.message ?: "上传请求无效"}；请重新打开文件管理会话")
                                 return@collect
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                abortUploadSession()
+                                abortSession()
                                 Logger.e("FileUpload: 无法创建临时缓存文件 (Error=${e.javaClass.simpleName})")
                                 sendError("无法创建临时缓存文件: ${e.message}；请重新打开文件管理会话")
                                 return@collect
@@ -175,7 +181,7 @@ class FileManager internal constructor(
         val cacheFile = File.createTempFile("nezha_upload_", ".tmp", context.cacheDir)
         try {
             UploadSession.create(targetPath, declaredSize, cacheFile).also {
-                uploadState = UploadState.Active(it)
+                sessionState = SessionState.Uploading(it)
             }
         } catch (e: Exception) {
             try {
@@ -186,153 +192,72 @@ class FileManager internal constructor(
         }
     }
 
-    /**
-     * 列出指定目录的内容并发送给 Dashboard。
-     *
-     * ## 策略优先级（关键修复）
-     * Android 11+ 的 Scoped Storage FUSE 层会过滤 File.listFiles() 的结果——
-     * 即使返回非 null，结果中也可能**只包含目录而过滤掉所有文件**。
-     * 因此当 Root/Shizuku 可用时，**优先使用 RootShell ls** 绕过 FUSE 限制。
-     *
-     * 1. Root/Shizuku 模式：优先 `ls -1Ap`（绕过 FUSE，看到完整文件列表）
-     * 2. Java IO：普通模式或 Root ls 失败时使用 `File.listFiles()`
-     * 3. 兜底：回退到 DEFAULT_HOME
-     */
-    private suspend fun listDir(requestedDir: String) {
-        // 空路径处理（Dashboard 初次连接可能发送空字符串）
-        var dir = requestedDir.ifBlank { DEFAULT_HOME }
-        val isRootMode = privilegedAuthorized()
-
-        // ── 策略 1：Root/Shizuku 模式优先使用 ls 命令 ──────────────────────
-        // 关键：Android 11+ FUSE 会过滤 File.listFiles()，导致只能看到文件夹，
-        // ls 命令直接通过内核读取 inode，不受 FUSE 过滤影响。
-        if (isRootMode) {
-            val shellEntries = listDirViaShell(dir)
-            if (shellEntries != null) {
-                if (!dir.endsWith("/")) dir += "/"
-                val response = buildListDirResponse(dir, shellEntries)
-                Logger.i("FileManager: 高权限列目录成功")
-                sendData(response)
-                return
-            }
-            Logger.i("FileManager: 高权限列目录失败，回退到 Java IO")
+    private suspend fun listDir(requestedDir: String) = withContext(Dispatchers.IO) {
+        val requested = requestedDir.ifEmpty { DEFAULT_HOME }
+        val privileged = shell.isAuthorized()
+        for (path in listOf(requested, DEFAULT_HOME).distinct()) {
+            val entries = readDirectory(path, privileged) ?: continue
+            val responsePath = if (path.endsWith('/')) path else "$path/"
+            sendData(buildListDirResponse(responsePath, entries))
+            return@withContext
         }
+        sendError("无法访问目录: $requestedDir（也无法回退到 $DEFAULT_HOME）")
+    }
 
-        // ── 策略 2：Java IO（普通模式或 Root ls 失败时）───────────────────
-        val javaFile = File(dir)
-        val javaEntries = javaFile.listFiles()
-        if (javaEntries != null) {
-            val entries = javaEntries.map { file ->
-                // 使用 try-catch 保护 isDirectory 调用，
-                // 防止符号链接/FUSE 解析失败导致异常
-                val isDir = try { file.isDirectory } catch (_: Exception) { false }
-                FileEntry(file.name, isDir)
-            }
-            if (!dir.endsWith("/")) dir += "/"
-            Logger.i("FileManager: Java IO 列目录成功")
-            val response = buildListDirResponse(dir, entries)
-            sendData(response)
-            return
+    private suspend fun readDirectory(path: String, privileged: Boolean): List<FileEntry>? {
+        // Prefer the elevated view because scoped storage can return only the visible entries.
+        if (privileged) {
+            val result = shell.run(shell.directoryListCommand(path), 5_000)
+            if (result.successful) parseDirectoryEntries(result.output)?.let { return it }
         }
+        return File(path).listFiles()?.map { FileEntry(it.name, it.isDirectory) }
+    }
 
-        // ── 策略 3：非 Root 模式下 Java IO 失败，不再尝试 RootShell 兜底 ─────
-        // [安全修复] 原实现在 rootMode=false 时仍会回退到 RootShell/su 提权，
-        // 导致用户以为关闭了高权限模式，文件管理器仍可能获得高权限。
-        if (!isRootMode) {
-            Logger.i("FileManager: Java IO 列目录失败，未授权高权限回退")
-        }
-
-        // ── 最终兜底：回退到 DEFAULT_HOME ───────────────────────────────────
-        Logger.i("FileManager: 无法访问目录，回退到默认目录")
-        dir = DEFAULT_HOME
-        // 兜底路径也优先 Root ls
-        if (isRootMode) {
-            val shellEntries = listDirViaShell(dir)
-            if (shellEntries != null) {
-                val response = buildListDirResponse(dir, shellEntries)
-                sendData(response)
-                return
-            }
-        }
-        val fallbackEntries = File(dir).listFiles()
-        if (fallbackEntries != null) {
-            val response = buildListDirResponse(dir, fallbackEntries.map {
-                val isDir = try { it.isDirectory } catch (_: Exception) { false }
-                FileEntry(it.name, isDir)
-            })
-            sendData(response)
-        } else {
-            sendError("无法访问目录: $requestedDir（也无法回退到 $DEFAULT_HOME）")
+    private fun parseDirectoryEntries(output: String): List<FileEntry>? {
+        if (output.isEmpty()) return emptyList()
+        if (output.last() != '\u0000') return null
+        return output.dropLast(1).split('\u0000').map { record ->
+            if (record.length < 2 || (record[0] != '0' && record[0] != '1')) return null
+            FileEntry(record.substring(1), record[0] == '1')
         }
     }
 
     /**
-     * 通过 RootShell 的 ls 命令列出目录内容。
+     * 发送一个文件：先发 12 字节头（标识 + 声明长度），随后恰好发送声明长度的内容。
      *
-     * 使用 `ls -1Ap`：
-     * - `-1`：每行一个条目
-     * - `-A`：显示隐藏文件（除 . 和 ..）
-     * - `-p`：目录末尾追加 `/`
-     *
-     * @return 文件条目列表，失败返回 null
+     * 面板按声明长度计数，收满才结束接收。因此内容多一个字节或少一个字节都不行：
+     * 文件在读取期间变长、变短或读取中断时均报错。头帧一旦发出，
+     * 面板就停在"接收文件"状态，此后的失败使本会话进入排空状态（见 [SessionState.Aborted]）。
      */
-    private suspend fun listDirViaShell(dir: String): List<FileEntry>? {
-        val shellResult = executePrivileged("ls -1Ap ${shellEscape(dir)}", 5_000)
-        if (!shellResult.successful) return null
-
-        val entries = shellResult.output.lines()
-            .filter { it.isNotBlank() }
-            .map { line ->
-                if (line.endsWith("/")) {
-                    FileEntry(line.dropLast(1), isDir = true)
-                } else {
-                    FileEntry(line, isDir = false)
-                }
-            }
-        return entries
-    }
-
     private suspend fun download(filePath: String) {
+        val declaredSize: Long
+        val inputStream: InputStream
         try {
-            val sourceOverride = downloadSourceOverride
-            val fileSize = if (sourceOverride == null) {
-                getFileSize(filePath)
-            } else {
-                sourceOverride.size(filePath)
-            }
-            if (fileSize == null) {
-                sendError("无法获取文件信息: $filePath")
-                return
-            }
-            if (fileSize <= 0L) {
-                sendError("请求的文件为空")
-                return
-            }
+            declaredSize = downloads.size(filePath) ?: return sendError("无法获取文件信息: $filePath")
+            if (declaredSize <= 0L) return sendError("请求的文件为空")
+            inputStream = downloads.open(filePath) ?: return sendError("无法打开文件: $filePath（权限不足）")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.e("FileManager: 下载失败 (Error=${e.javaClass.simpleName})")
+            return sendError("下载失败: ${e.message}")
+        }
 
-            val inputStream = if (sourceOverride == null) {
-                openInputStreamForPath(filePath)
-            } else {
-                sourceOverride.open(filePath)
-            }
-            if (inputStream == null) {
-                sendError("无法打开文件: $filePath（权限不足）")
-                return
-            }
-
-            val closeLock = Any()
-            var streamClosed = false
-            fun closeInputStream() {
-                synchronized(closeLock) {
-                    if (streamClosed) return
-                    streamClosed = true
-                    try {
-                        inputStream.close()
-                    } catch (e: Exception) {
-                        Logger.e("FileManager: 关闭下载流失败 (Error=${e.javaClass.simpleName})")
-                    }
+        var headerSent = false
+        val closeLock = Any()
+        var streamClosed = false
+        fun closeInputStream() {
+            synchronized(closeLock) {
+                if (streamClosed) return
+                streamClosed = true
+                try {
+                    inputStream.close()
+                } catch (e: Exception) {
+                    Logger.e("FileManager: 关闭下载流失败 (Error=${e.javaClass.simpleName})")
                 }
             }
-
+        }
+        try {
             coroutineScope {
                 val cancellationCloser = launch(
                     context = Dispatchers.IO,
@@ -349,16 +274,24 @@ class FileManager internal constructor(
                 try {
                     val headerBuf = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
                     headerBuf.put(FILE_DATA_IDENTIFIER)
-                    headerBuf.putLong(fileSize)
+                    headerBuf.putLong(declaredSize)
+                    headerSent = true
                     sendData(headerBuf.array())
 
                     val buffer = ByteArray(BUFFER_SIZE)
-                    while (true) {
+                    var remaining = declaredSize
+                    while (remaining > 0) {
+                        val wanted = minOf(buffer.size.toLong(), remaining).toInt()
                         val bytesRead = withContext(Dispatchers.IO) {
-                            inputStream.read(buffer)
+                            inputStream.read(buffer, 0, wanted)
                         }
-                        if (bytesRead == -1) break
+                        if (bytesRead == -1) throw IOException("文件内容少于声明长度")
                         if (bytesRead > 0) {
+                            remaining -= bytesRead
+                            if (remaining == 0L) {
+                                if (inputStream.read() != -1) throw IOException("读取期间文件长度发生变化")
+                                downloads.verifyComplete(inputStream)
+                            }
                             sendData(buffer.copyOf(bytesRead))
                         }
                     }
@@ -373,7 +306,14 @@ class FileManager internal constructor(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Logger.e("FileManager: 下载失败 (Error=${e.javaClass.simpleName})")
-            sendError("下载失败: ${e.message}")
+            if (headerSent) {
+                abortSession()
+                sendError("下载失败: ${e.message}；请重新打开文件管理会话")
+            } else {
+                sendError("下载失败: ${e.message}")
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { closeInputStream() }
         }
     }
 
@@ -383,7 +323,7 @@ class FileManager internal constructor(
                 UploadWriteResult.AwaitingMore -> return
                 UploadWriteResult.Complete -> completeUpload(session)
                 is UploadWriteResult.Rejected -> {
-                    abortUploadSession()
+                    abortSession()
                     Logger.e("FileUpload: 上传校验失败 (Error=DeclaredSizeExceeded)")
                     sendError("${result.message}；请重新打开文件管理会话")
                 }
@@ -391,7 +331,7 @@ class FileManager internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            abortUploadSession()
+            abortSession()
             Logger.e("FileUpload: 写入缓存文件失败 (Error=${e.javaClass.simpleName})")
             sendError("写入文件失败: ${e.message}；请重新打开文件管理会话")
         }
@@ -404,123 +344,27 @@ class FileManager internal constructor(
                 session.close()
             }
             Logger.i("FileUpload: 缓存完成，正在保存")
-            val saveFailure = moveFileToTarget(session.cacheFile, session.targetPath)
+            val saveFailure = uploads.save(session.cacheFile, session.targetPath)
             if (saveFailure == null) {
                 saved = true
                 sendData(COMPLETE_IDENTIFIER)
                 Logger.i("FileUpload: 文件上传完成")
             } else {
-                uploadState = UploadState.Aborted
+                sessionState = SessionState.Aborted
                 sendError("文件保存失败（$saveFailure），请检查目标类型、权限和剩余空间: ${session.targetPath}；请重新打开文件管理会话")
                 Logger.e("FileUpload: 无法保存到目标路径")
             }
         } finally {
-            uploadState = if (saved) UploadState.Idle else UploadState.Aborted
+            sessionState = if (saved) SessionState.Idle else SessionState.Aborted
             session.abort()
         }
     }
 
-    /** 中止上传；本会话后续所有入站帧只排空，重新打开文件管理器后才能接收新指令。 */
-    private fun abortUploadSession() {
-        val session = (uploadState as? UploadState.Active)?.session
-        uploadState = UploadState.Aborted
+    /** 本会话后续所有入站帧只排空，重新打开文件管理器后才能接收新指令；进行中的上传一并丢弃。 */
+    private fun abortSession() {
+        val session = (sessionState as? SessionState.Uploading)?.session
+        sessionState = SessionState.Aborted
         session?.abort()
-    }
-
-    /** Null means all required save steps succeeded; otherwise returns a fixed diagnostic. */
-    private suspend fun moveFileToTarget(sourceFile: File, targetPath: String): String? {
-        val isRootMode = privilegedAuthorized()
-
-        // 第一次尝试：Java API
-        try {
-            val target = File(targetPath)
-            if (target.isDirectory) return "目标是目录"
-            target.parentFile?.mkdirs()
-            withContext(Dispatchers.IO) {
-                copyFile(sourceFile, target)
-            }
-            if (target.exists() && target.length() == sourceFile.length()) return null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {}
-
-        // [安全修复] 仅在 rootMode=true 时才尝试 RootShell 提权写入
-        if (!isRootMode) {
-            Logger.i("FileManager: Java API 写入失败且 rootMode=false，不尝试提权兜底")
-            return "普通写入失败且未授权高权限写入"
-        }
-
-        // 第二次尝试：RootShell（内部统一处理 su/Shizuku 回退和超时）
-        try {
-            val parentDir = File(targetPath).parent ?: ""
-            val command = buildList {
-                // Dedicated exit statuses identify the failed step without exposing raw shell output.
-                if (parentDir.isNotEmpty()) add("mkdir -p ${shellEscape(parentDir)} || exit 71")
-                add("cp ${shellEscape(sourceFile.absolutePath)} ${shellEscape(targetPath)} || exit 72")
-                add("chmod 600 ${shellEscape(targetPath)} || exit 73")
-            }.joinToString("\n")
-            val result = executePrivileged(command, 120_000)
-            if (!result.successful) return when {
-                result.timedOut -> "高权限保存超时"
-                result.exitCode == 71 -> "创建目标目录失败"
-                result.exitCode == 72 -> "复制文件失败"
-                result.exitCode == 73 -> "设置目标权限失败"
-                !result.outputComplete || result.truncated -> "高权限执行结果不完整"
-                else -> "高权限命令失败（退出码 ${result.exitCode ?: "未知"}）"
-            }
-            return if (withContext(Dispatchers.IO) { getFileSize(targetPath) } == sourceFile.length()) null
-                else "目标文件长度校验失败"
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return "高权限保存失败"
-        }
-    }
-
-    private suspend fun getFileSize(path: String): Long? {
-        val file = File(path)
-        if (file.exists() && file.canRead()) {
-            return file.length()
-        }
-        if (!privilegedAuthorized()) return null
-        val result = executePrivileged("stat -c %s ${shellEscape(path)}", 5_000)
-        return if (result.successful) result.output.trim().toLongOrNull() else null
-    }
-
-    /**
-     * 打开文件的 InputStream。
-     *
-     * ## 策略优先级（与 listDir 一致的 Root-first 策略）
-     * Root/Shizuku 模式下优先通过 [RootShell] 打开流式 `cat` 命令，
-     * 防止 FUSE 层因 Scoped Storage 拦截文件读取。RootShell 会再次强制校验权限。
-     *
-     * 1. Root 模式：优先使用集中授权的高权限输入流
-     * 2. Java FileInputStream（非 Root 或 su 失败时）
-     */
-    private suspend fun openInputStreamForPath(path: String): InputStream? {
-        val isRootMode = RootShell.isAuthorized()
-
-        // ── 策略 1：Root 模式优先使用集中授权的流式命令 ───────────────────
-        if (isRootMode) {
-            val privilegedInput = withContext(Dispatchers.IO) {
-                RootShell.openCommandInputStream("cat ${shellEscape(path)}")
-            }
-            if (privilegedInput != null) {
-                Logger.i("FileManager: 使用已授权高权限读取文件")
-                return privilegedInput
-            }
-            Logger.i("FileManager: 高权限读取不可用，回退到 Java IO")
-        }
-
-        // ── 策略 2：Java FileInputStream ────────────────────────────────
-        try {
-            val file = File(path)
-            if (file.exists() && file.canRead()) {
-                return FileInputStream(file)
-            }
-        } catch (_: Exception) {}
-
-        return null
     }
 
     private data class FileEntry(val name: String, val isDir: Boolean)
@@ -585,16 +429,11 @@ class FileManager internal constructor(
     private fun close() {
         if (closed.getAndSet(true)) return
         Logger.i("FileManager: 正在关闭文件管理会话")
-        abortUploadSession()
+        abortSession()
         outputChannel.close()
     }
 
 
-}
-
-internal interface DownloadFileSource {
-    suspend fun size(path: String): Long?
-    suspend fun open(path: String): InputStream?
 }
 
 /**

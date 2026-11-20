@@ -9,7 +9,7 @@ import kotlinx.coroutines.withContext
 /** First UI read: suspend for initialization, read only on IO, and return an explicit failure state. */
 internal suspend fun awaitInitialConfiguration(
     readiness: ConfigurationReadiness,
-    readSnapshot: () -> ConfigurationSnapshot,
+    readSnapshot: suspend () -> ConfigurationSnapshot,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     warningTimeoutMillis: Long = 15_000L,
     onSlowInitialization: () -> Unit = {}

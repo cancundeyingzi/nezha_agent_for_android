@@ -10,8 +10,10 @@ import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.core.model.SimulatorDraft
 import com.nezhahq.agent.ui.UiEvents
 import com.nezhahq.agent.util.ConfigurationOperationGate
+import com.nezhahq.agent.util.ConfigurationOperationObsoleteException
+import com.nezhahq.agent.util.ConfigurationOperationToken
 import com.nezhahq.agent.util.ConfigurationReadiness
-import com.nezhahq.agent.util.ConfigurationRecoveryState
+import com.nezhahq.agent.util.ConfigurationResetCoordinator
 import com.nezhahq.agent.util.Logger
 import com.nezhahq.agent.util.SnapshotApplyMode
 import com.nezhahq.agent.util.awaitInitialConfiguration
@@ -33,45 +35,72 @@ internal class UiConfigurationCoordinator(
     private val repository: ConfigRepository,
     private val readiness: ConfigurationReadiness,
     private val events: UiEvents,
-    private val io: CoroutineDispatcher = Dispatchers.IO
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val resets: ConfigurationResetCoordinator = ConfigurationResetCoordinator(repository, scope, io)
 ) {
     private val mutable = MutableStateFlow(UiConfigurationState())
     val state = mutable.asStateFlow()
-    private val recovery = ConfigurationRecoveryState()
-    private val operations = ConfigurationOperationGate { busy -> update { it.copy(writing = busy) } }
+    private val operations = ConfigurationOperationGate { busy -> update { it.copy(writing = busy || resets.state.working) } }
     private val editedConnection = mutableSetOf<ConnectionField>()
     private val editedSimulator = mutableSetOf<SimulatorField>()
-    private var resetSnapshotApplied: (() -> Unit)? = null
+    private var resetObservation: AutoCloseable? = null
     private var initialized = false
+    private var closed = false
 
     /** Assembly calls this last: constructing the coordinator performs no repository reads. */
     fun initialize() {
-        if (initialized) return
+        if (initialized || closed) return
         initialized = true
+        var followingReset = resets.state.pending
+        var observedGeneration = resets.state.generation
+        resetObservation = resets.observe { reset ->
+            if (reset.pending) {
+                followingReset = true
+                editedConnection.clear()
+                editedSimulator.clear()
+                update { UiConfigurationState(loading = false, writing = reset.working, resetting = reset.working,
+                    resetPending = true, storageStatus = StorageStatus.UNAVAILABLE,
+                    storageError = reset.error ?: if (reset.clearingStorage) "正在清空配置…" else "正在等待探针和模拟器退出…",
+                    connectionVersion = it.connectionVersion + 1) }
+                operations.invalidate()
+            } else if ((followingReset || reset.generation > observedGeneration) && reset.snapshot != null) {
+                followingReset = false
+                applySnapshot(reset.snapshot, SnapshotApplyMode.RELOAD_AFTER_RESET)
+                update { it.copy(loading = false, writing = false, resetting = false) }
+                events.sendLong("配置已重置，请重新填写连接信息")
+            }
+            observedGeneration = reset.generation
+        }
+        if (resets.state.pending) return
+        val token = resets.access.capture() ?: return
         scope.launch {
             try {
                 val snapshot = awaitInitialConfiguration(
                     readiness = readiness,
-                    readSnapshot = { repository.loadConfigurationSnapshot() },
+                    readSnapshot = { resets.access.execute(token) { repository.loadConfigurationSnapshot() } },
                     warningTimeoutMillis = 15_000L,
-                    onSlowInitialization = { events.sendLong("配置存储打开较慢（可能正在迁移旧的加密配置），仍在等待，请稍候…") },
+                    onSlowInitialization = { if (isCurrent(token)) events.sendLong("配置存储打开较慢（可能正在迁移旧的加密配置），仍在等待，请稍候…") },
                     ioDispatcher = io
                 )
-                applySnapshot(snapshot, SnapshotApplyMode.INITIAL_LOAD)
+                if (isCurrent(token)) {
+                    applySnapshot(snapshot, SnapshotApplyMode.INITIAL_LOAD)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                Logger.e("Configuration: 配置加载失败 (Error=${failure.javaClass.simpleName})")
-                update { it.copy(storageStatus = StorageStatus.UNAVAILABLE) }
+                if (isCurrent(token)) {
+                    Logger.e("Configuration: 配置加载失败 (Error=${failure.javaClass.simpleName})")
+                    update { it.copy(storageStatus = StorageStatus.UNAVAILABLE) }
+                }
             } finally {
-                update { it.copy(loading = false) }
+                if (isCurrent(token)) update { it.copy(loading = false) }
             }
-            if (!state.value.storageAvailable) reportProblem(STORAGE_UNAVAILABLE_MESSAGE)
+            if (isCurrent(token) && !state.value.storageAvailable) reportProblem(STORAGE_UNAVAILABLE_MESSAGE)
         }
     }
 
     fun editConnection(transform: (ConnectionFields) -> ConnectionFields): Boolean {
-        if (!state.value.canEditDraft) return false
+        if (closed || !state.value.canEditDraft) return false
         val current = state.value
         val fields = transform(current.connection)
         if (fields == current.connection) return false
@@ -81,7 +110,7 @@ internal class UiConfigurationCoordinator(
     }
 
     fun editSimulator(transform: (SimulatorFields) -> SimulatorFields) {
-        if (!state.value.canEditDraft) return
+        if (closed || !state.value.canEditDraft) return
         val current = state.value.simulator
         val next = transform(current)
         recordSimulatorEdits(current, next)
@@ -89,13 +118,15 @@ internal class UiConfigurationCoordinator(
     }
 
     fun parseConnection(transform: suspend (ConnectionFields) -> ConnectionFields, onApplied: () -> Unit) {
-        if (!state.value.canEditDraft) return
+        if (closed || !state.value.canEditDraft) return
+        val token = resets.access.capture() ?: return
         val lease = operations.tryBegin() ?: return
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 currentCoroutineContext().ensureActive()
                 val fields = transform(state.value.connection)
                 currentCoroutineContext().ensureActive()
+                if (!isCurrent(token)) return@launch
                 // A paste accepts the resulting draft, including explicit values equal to defaults.
                 editedConnection.addAll(ConnectionField.entries)
                 update { it.copy(connection = fields, connectionVersion = it.connectionVersion + 1) }
@@ -103,8 +134,10 @@ internal class UiConfigurationCoordinator(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                Logger.e("Configuration: 剪贴板配置解析失败 (Error=${failure.javaClass.simpleName})")
-                events.sendLong("剪贴板配置解析失败，请检查安装命令后重试")
+                if (isCurrent(token)) {
+                    Logger.e("Configuration: 剪贴板配置解析失败 (Error=${failure.javaClass.simpleName})")
+                    events.sendLong("剪贴板配置解析失败，请检查安装命令后重试")
+                }
             } finally {
                 lease.close()
             }
@@ -112,6 +145,7 @@ internal class UiConfigurationCoordinator(
     }
 
     fun requireStorage(action: String): Boolean {
+        if (closed) return false
         val current = state.value
         if (current.canPersist) return true
         when {
@@ -140,15 +174,10 @@ internal class UiConfigurationCoordinator(
         { update { it.copy(tools = settings) }; onSuccess() }
     )
 
-    fun saveCapability(capability: RemoteCapability, enabled: Boolean, onSuccess: () -> Unit) = persist(
+    fun saveCapability(capability: RemoteCapability, enabled: Boolean) = persist(
         "保存远程能力设置", "远程能力设置保存失败", { repository.saveRemoteCapability(capability, enabled) },
         {
-            update { current -> current.copy(capabilities = when (capability) {
-                RemoteCapability.SHELL -> current.capabilities.copy(shellEnabled = enabled)
-                RemoteCapability.FILE_MANAGER -> current.capabilities.copy(fileManagerEnabled = enabled)
-                RemoteCapability.NAT -> current.capabilities.copy(natEnabled = enabled)
-            }) }
-            onSuccess()
+            update { current -> current.copy(capabilities = current.capabilities.withCapability(capability, enabled)) }
         }
     )
 
@@ -161,20 +190,25 @@ internal class UiConfigurationCoordinator(
 
     private fun persist(action: String, failureMessage: String, write: () -> Result<Unit>, onSuccess: () -> Unit, onFailure: () -> Unit = {}) {
         if (!requireStorage(action)) { onFailure(); return }
+        val token = resets.access.capture() ?: run { onFailure(); return }
         val lease = operations.tryBegin() ?: run { onFailure(); return }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val (saved, status) = try {
                 currentCoroutineContext().ensureActive()
-                withContext(io) { write().isSuccess to repository.storageStatus() }
+                withContext(io) { resets.access.execute(token) { write().isSuccess to repository.storageStatus() } }
+            } catch (_: ConfigurationOperationObsoleteException) {
+                return@launch
             } catch (cancelled: CancellationException) {
-                onFailure()
+                if (isCurrent(token)) onFailure()
                 throw cancelled
             } catch (failure: Exception) {
+                if (!isCurrent(token)) return@launch
                 Logger.e("Configuration: 配置保存失败 (Error=${failure.javaClass.simpleName})")
                 false to StorageStatus.UNAVAILABLE
             } finally {
                 lease.close()
             }
+            if (!isCurrent(token)) return@launch
             update { it.copy(storageStatus = status) }
             if (saved && status.isUsable) {
                 update { it.copy(storageError = null) }
@@ -188,49 +222,50 @@ internal class UiConfigurationCoordinator(
         }
     }
 
-    fun retry() = recover(reset = false, beforeReset = {})
+    fun retry() {
+        if (closed) return
+        if (resets.state.pending) { resets.retry(); return }
+        recover()
+    }
 
-    fun reset(onResetSnapshotApplied: () -> Unit = {}, beforeReset: () -> Unit) =
-        recover(reset = true, beforeReset = beforeReset, onResetSnapshotApplied = onResetSnapshotApplied)
-
-    private fun recover(reset: Boolean, beforeReset: () -> Unit, onResetSnapshotApplied: (() -> Unit)? = null) {
+    fun reset(onResetSnapshotApplied: () -> Unit = {}, beforeReset: suspend () -> Unit = {}) {
         val current = state.value
-        if (current.loading || current.recovering || current.writing) return
+        if (closed || current.loading || current.recovering || current.writing) return
+        resets.request(beforeReset, onResetSnapshotApplied)
+    }
+
+    fun close() { closed = true; resetObservation?.close(); resetObservation = null; operations.invalidate() }
+
+    private fun recover() {
+        val current = state.value
+        if (closed || current.loading || current.recovering || current.writing) return
+        val token = resets.access.capture() ?: return
         val lease = operations.tryBegin() ?: return
-        if (reset) {
-            recovery.confirmReset()
-            // Keep the reset's presentation target through failures and ordinary retry calls.
-            resetSnapshotApplied = onResetSnapshotApplied
-            editedConnection.clear()
-            editedSimulator.clear()
-            // A failed reset must not leave old secrets or a Root grant available to a later save.
-            update { UiConfigurationState(loading = false, writing = true, resetting = true,
-                resetPending = true, storageStatus = StorageStatus.UNAVAILABLE,
-                connectionVersion = it.connectionVersion + 1) }
-        } else update { it.copy(retrying = true) }
+        update { it.copy(retrying = true) }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 currentCoroutineContext().ensureActive()
-                if (reset) beforeReset()
                 val snapshot = withContext(io) {
-                    val status = if (reset) {
-                        if (repository.resetStorage()) repository.storageStatus() else StorageStatus.UNAVAILABLE
-                    } else recovery.retryStorage(repository)
-                    if (status.isUsable) repository.loadConfigurationSnapshot() else ConfigurationSnapshot.DEFAULTS
+                    resets.access.execute(token) {
+                        val status = repository.initializeStorage(retry = true)
+                        if (status.isUsable) repository.loadConfigurationSnapshot() else ConfigurationSnapshot.DEFAULTS
+                    }
                 }
+                if (!isCurrent(token)) return@launch
                 update { it.copy(storageStatus = snapshot.status) }
                 if (snapshot.status.isUsable) {
-                    applySnapshot(snapshot, recovery.applyMode)
-                    events.sendLong(if (reset) "配置已重置，请重新填写连接信息" else "加密配置存储已恢复")
-                } else reportProblem(if (reset) "配置存储重置失败，请稍后重试" else STORAGE_UNAVAILABLE_MESSAGE)
+                    applySnapshot(snapshot, SnapshotApplyMode.INITIAL_LOAD)
+                    events.sendLong("加密配置存储已恢复")
+                } else reportProblem(STORAGE_UNAVAILABLE_MESSAGE)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                if (!isCurrent(token)) return@launch
                 update { it.copy(storageStatus = StorageStatus.UNAVAILABLE) }
                 Logger.e("Configuration: 配置恢复失败 (Error=${failure.javaClass.simpleName})")
                 reportProblem(STORAGE_UNAVAILABLE_MESSAGE)
             } finally {
-                update { it.copy(resetting = false, retrying = false) }
+                if (isCurrent(token)) update { it.copy(retrying = false) }
                 lease.close()
             }
         }
@@ -273,12 +308,6 @@ internal class UiConfigurationCoordinator(
             editedConnection.clear()
             editedSimulator.clear()
         }
-        recovery.snapshotApplied(mode)
-        if (mode == SnapshotApplyMode.RELOAD_AFTER_RESET) {
-            val applied = resetSnapshotApplied
-            resetSnapshotApplied = null
-            applied?.invoke()
-        }
     }
 
     private fun recordConnectionEdits(before: ConnectionFields, after: ConnectionFields) {
@@ -302,6 +331,7 @@ internal class UiConfigurationCoordinator(
     private enum class SimulatorField { SERVER, PORT, SECRET, TLS, THREADS }
 
     private fun reportProblem(message: String) { update { it.copy(storageError = message) }; events.sendLong(message) }
+    private fun isCurrent(token: ConfigurationOperationToken): Boolean = !closed && resets.access.isCurrent(token)
     private inline fun update(transform: (UiConfigurationState) -> UiConfigurationState) { mutable.value = transform(mutable.value) }
 }
 

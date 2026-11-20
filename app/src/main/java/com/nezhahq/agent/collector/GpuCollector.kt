@@ -12,11 +12,14 @@ import com.nezhahq.agent.util.Logger
 import com.nezhahq.agent.util.RootShell
 import com.nezhahq.agent.util.shellEscape
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 private const val DUMPSYS_THROTTLE_MS = 5_000L
+private const val GPU_SYSFS_READ_TIMEOUT_MS = 500L
+private const val GPU_SYSFS_SCAN_TIMEOUT_MS = 1_500L
 private const val PRIVILEGED_UNAVAILABLE_RETRY_MS = 30_000L
 
 // 硬件名称和厂商在 App 进程期间不变，Runtime 重建复用成功查询。
@@ -557,7 +560,7 @@ class GpuCollector internal constructor(
 
         for (entry in sortedEntries) {
             try {
-                val raw = RootShell.executeFirstLine("cat ${shellEscape(entry.path)} 2>/dev/null")
+                val raw = readSysfsLine(entry.path)
                 if (!raw.isNullOrBlank()) {
                     val value = entry.parser(raw)
                     if (value != null) {
@@ -581,7 +584,7 @@ class GpuCollector internal constructor(
         val path = state.sysfsPath ?: return emptyList()
         val parser = state.parser ?: return emptyList()
         return try {
-            val raw = RootShell.executeFirstLine("cat ${shellEscape(path)} 2>/dev/null")
+            val raw = readSysfsLine(path)
             if (!raw.isNullOrBlank()) {
                 val value = parser(raw)
                 if (value != null) return listOf(value.coerceIn(0.0, 100.0))
@@ -605,7 +608,7 @@ class GpuCollector internal constructor(
      *
      * @return 解析出的 GPU 使用率，未找到或解析失败返回 null
      */
-    private fun probeDynamicScan(state: ModeState): Double? {
+    private suspend fun probeDynamicScan(state: ModeState): Double? {
         if (state.probeCompleted) return null // 已扫描过，不重复
 
         try {
@@ -617,14 +620,14 @@ class GpuCollector internal constructor(
                 "-name 'utilization' -path '*mali*' " +
                 "\\) 2>/dev/null | head -5"
 
-            val output = RootShell.execute(scanCmd)
+            val output = RootShell.executeIsolated(scanCmd, GPU_SYSFS_SCAN_TIMEOUT_MS)
             if (output.isNotBlank()) {
                 for (path in output.lineSequence()) {
                     val trimmed = path.trim()
                     if (trimmed.isEmpty()) continue
 
                     // 尝试读取并用通用 parser 解析
-                    val raw = RootShell.executeFirstLine("cat ${shellEscape(trimmed)} 2>/dev/null")
+                    val raw = readSysfsLine(trimmed)
                     if (!raw.isNullOrBlank()) {
                         val value = tryGenericParse(raw, trimmed)
                         if (value != null) {
@@ -637,6 +640,8 @@ class GpuCollector internal constructor(
                     }
                 }
             }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (e: Exception) {
             Logger.e("GpuCollector: P1.5 动态扫描异常", e)
         }
@@ -644,6 +649,9 @@ class GpuCollector internal constructor(
         state.probeCompleted = true
         return null
     }
+
+    private fun readSysfsLine(path: String): String? =
+        RootShell.executeFirstLine("cat ${shellEscape(path)} 2>/dev/null", GPU_SYSFS_READ_TIMEOUT_MS)
 
     /**
      * 通用解析器：尝试从原始文本中提取 GPU 使用率数值。
@@ -706,66 +714,8 @@ class GpuCollector internal constructor(
         return result?.let { listOf(it) } ?: emptyList()
     }
 
-    /**
-     * P2 内部实现：执行 dumpsys 并解析利用率字段。
-     *
-     * 尝试匹配常见格式：
-     * - "GPU Utilization: 15%"
-     * - "GPUTotalUtilization: 15%"
-     * - "Load: 15%"
-     * - "gpu_loading: 15"
-     *
-     * 用 [RootShell.executeIsolated] 而不是共享持久会话：dumpsys 是本采集链上最慢的命令，
-     * 而那个会话是全进程唯一的——指标循环每 2 秒已经要在它上面串行跑近十条命令，还要和
-     * FileManager 的 ls/stat 抢同一把锁。把慢命令压在上面，累计耗时可能突破面板的状态回执
-     * 预算，看门狗会据此判定连接已死。独立进程要多付一次 su 启动开销，但这条路本就被节流到
-     * 最多 5 秒一次，且只在 sysfs 全部失败的设备上才会走到。
-     *
-     * @return 解析出的 GPU 使用率，解析失败返回 null
-     */
-    private suspend fun readDumpsysInternal(): Double? {
-        try {
-            // 尝试 dumpsys gpu
-            val gpuOutput = RootShell.executeIsolated("dumpsys gpu 2>/dev/null")
-            if (gpuOutput.isNotBlank()) {
-                val match = DUMPSYS_UTIL_RE.find(gpuOutput)
-                if (match != null) {
-                    val value = match.groupValues[1].toDoubleOrNull()
-                    if (value != null) return value.coerceIn(0.0, 100.0)
-                }
-            }
-        } catch (cancellation: CancellationException) {
-            // 改用 executeIsolated 之后这里才会收到取消：它是 suspend 的，而
-            // CancellationException 是 Exception 的子类，被下面的兜底吞掉会让协程取消失效——
-            // 白跑一次 SurfaceFlinger，还会把 null 连同新时间戳写进节流缓存，
-            // 使重连后 5 秒内 GPU 一律上报空。
-            throw cancellation
-        } catch (_: Exception) {
-            // dumpsys 不可用
-        }
-
-        try {
-            // 备选: dumpsys SurfaceFlinger 中的 GPU 相关字段
-            val sfOutput = RootShell.executeIsolated(
-                "dumpsys SurfaceFlinger --latency 2>/dev/null | head -20"
-            )
-            if (sfOutput.isNotBlank()) {
-                // SurfaceFlinger 的 latency 输出较间接，仅作最终尝试
-                val match = DUMPSYS_UTIL_RE.find(sfOutput)
-                if (match != null) {
-                    val value = match.groupValues[1].toDoubleOrNull()
-                    if (value != null) return value.coerceIn(0.0, 100.0)
-                }
-            }
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
-            // SurfaceFlinger 不可用
-        }
-
-        return null
-    }
-
+    private suspend fun readDumpsysInternal(): Double? =
+        readGpuDumpsys { command, timeout -> RootShell.executeIsolated(command, timeout) }
     // ══════════════════════════════════════════════════════════════════════════
     // 进程级共享常量：正则与路径表都与实例状态无关，放在伴生对象里只编译/分配一次，
     // 而不是每 new 一个采集器就重建一遍。
@@ -774,12 +724,6 @@ class GpuCollector internal constructor(
     private companion object {
         /** 空白分割正则 */
         val WHITESPACE_RE = Regex("\\s+")
-
-        /** dumpsys 输出中 GPU 利用率字段的匹配正则 */
-        val DUMPSYS_UTIL_RE = Regex(
-            """(?:GPU\s*(?:Total\s*)?Utilization|gpu[_\s]*load(?:ing)?|Load)\s*[:=]\s*(\d+)""",
-            RegexOption.IGNORE_CASE
-        )
 
         /** 通用百分比匹配正则 */
         val PERCENT_RE = Regex("""(\d+(?:\.\d+)?)\s*%""")
@@ -825,4 +769,29 @@ class GpuCollector internal constructor(
             }
         )
     }
+}
+
+private const val GPU_DUMPSYS_TIMEOUT_MS = 2_000L
+private const val GPU_DUMPSYS_PRIMARY_TIMEOUT_MS = 1_000L
+private val gpuDumpsysUsage = Regex(
+    """(?:GPU\s*(?:Total\s*)?Utilization|gpu[_\s]*load(?:ing)?|Load)\s*[:=]\s*(\d+)""",
+    RegexOption.IGNORE_CASE
+)
+
+internal suspend fun readGpuDumpsys(
+    run: suspend (command: String, timeoutMs: Long) -> String
+): Double? = withTimeoutOrNull(GPU_DUMPSYS_TIMEOUT_MS) {
+    suspend fun read(command: String, timeoutMs: Long): Double? {
+        val output = try {
+            run(command, timeoutMs)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return null
+        }
+        return gpuDumpsysUsage.find(output)?.groupValues?.get(1)?.toDoubleOrNull()?.coerceIn(0.0, 100.0)
+    }
+
+    read("dumpsys gpu 2>/dev/null", GPU_DUMPSYS_PRIMARY_TIMEOUT_MS)
+        ?: read("dumpsys SurfaceFlinger --latency 2>/dev/null | head -20", GPU_DUMPSYS_TIMEOUT_MS)
 }

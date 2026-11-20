@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
@@ -50,6 +51,9 @@ internal class ConnectionSupervisor(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (failure: Throwable) {
+                // gRPC can translate coroutine cancellation into StatusException(CANCELLED).
+                // A stopped runtime must not publish reconnecting or begin disconnect/retry work.
+                currentCoroutineContext().ensureActive()
                 try {
                     handleConnectionFailure(failure)
                 } catch (cancellation: CancellationException) {

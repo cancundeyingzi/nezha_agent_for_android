@@ -40,6 +40,7 @@ import com.nezhahq.agent.NekogramLiquidGlassBarView
 import com.nezhahq.agent.grpc.GrpcConnectionState
 import com.nezhahq.agent.service.AgentService
 import com.nezhahq.agent.service.AgentServiceRunningState
+import com.nezhahq.agent.service.AgentStopPhase
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
@@ -69,6 +70,23 @@ class AndroidLifecycleRegressionTest {
     }
 
     @After fun stopService() = stopAndAwaitResources()
+
+    @Test fun acknowledgedStopCompletesAfterRealChannelsAndCallbacksExit() {
+        val starts = fixture.starts.get()
+        AgentService.startOrReload(application)
+        awaitCondition("runtime started for acknowledged stop") { fixture.starts.get() == starts + 1 }
+        compose.runOnIdle { viewModel().stopAgent() }
+        awaitCondition("acknowledged resource shutdown") {
+            viewModel().state.value.run.stop.phase == AgentStopPhase.STOPPED
+        }
+        assertEquals(0, fixture.liveRuntimes.get())
+        assertEquals(fixture.registrations.get(), fixture.unregistrations.get())
+        awaitCondition("peer observed connection exit") {
+            fixture.acceptedConnections.get() == fixture.closedConnections.get()
+        }
+        assertFalse(viewModel().state.value.run.stop.blocksStart)
+        assertEquals(GrpcConnectionState.IDLE, application.container.connectionState.connectionState.value)
+    }
 
     @Test fun serviceStopAndSameProcessRecreationReleaseRealChannelsAndNetworkCallbacks() {
         val pid = Process.myPid()

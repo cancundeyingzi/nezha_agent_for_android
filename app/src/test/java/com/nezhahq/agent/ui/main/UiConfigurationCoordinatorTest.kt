@@ -50,7 +50,7 @@ class UiConfigurationCoordinatorTest {
         assertTrue(coordinator.editConnection { it.copy(server = "edited.invalid") })
         coordinator.editSimulator { it.copy(secret = "new-simulator") }
         coordinator.saveTools(KeepAliveSettings(audio = true))
-        coordinator.saveCapability(RemoteCapability.SHELL, true) { fail("must not refresh") }
+        coordinator.saveCapability(RemoteCapability.SHELL, true)
         assertEquals(0, repository.writes.get())
         assertEquals("edited.invalid", coordinator.state.value.connection.server)
         assertEquals("new-simulator", coordinator.state.value.simulator.secret)

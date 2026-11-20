@@ -3,18 +3,12 @@ package com.nezhahq.agent.service
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityService.ScreenshotResult
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
-import android.graphics.Bitmap
 import android.os.Build
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import androidx.annotation.RequiresApi
 import com.nezhahq.agent.util.Logger
 import java.io.File
-import java.io.FileOutputStream
-import java.util.concurrent.Executors
-import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 这是一个为了提高保活优先级而存在的无障碍服务。
@@ -24,7 +18,7 @@ class KeepAliveAccessibilityService : AccessibilityService() {
 
     sealed class ScreenshotSaveResult {
         data class Success(val path: String, val bytes: Long) : ScreenshotSaveResult()
-        data class Failure(val reason: String) : ScreenshotSaveResult()
+        data class Failure(val reason: String, val allowFallback: Boolean = true) : ScreenshotSaveResult()
     }
 
     companion object {
@@ -39,9 +33,7 @@ class KeepAliveAccessibilityService : AccessibilityService() {
             val service = activeService
                 ?: return ScreenshotSaveResult.Failure("无障碍服务未连接")
 
-            return withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
-                service.captureScreenshotToFile(File(path))
-            } ?: ScreenshotSaveResult.Failure("无障碍截图超时")
+            return service.captureScreenshotToFile(File(path))
         }
 
         private const val SCREENSHOT_TIMEOUT_MS = 10_000L
@@ -68,80 +60,17 @@ class KeepAliveAccessibilityService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.R)
     private suspend fun captureScreenshotToFile(targetFile: File): ScreenshotSaveResult =
-        suspendCancellableCoroutine { continuation ->
-            val executor = Executors.newSingleThreadExecutor()
-            continuation.invokeOnCancellation { executor.shutdown() }
-
-            try {
-                takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    executor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: ScreenshotResult) {
-                            val result = try {
-                                writeScreenshotResult(screenshot, targetFile)
-                            } catch (e: Exception) {
-                                Logger.e("KeepAliveAccessibilityService: 保存截图失败 (Error=${e.javaClass.simpleName})")
-                                ScreenshotSaveResult.Failure(e.message ?: "保存截图失败")
-                            } finally {
-                                executor.shutdown()
-                            }
-
-                            if (continuation.isActive) continuation.resume(result)
-                        }
-
-                        override fun onFailure(errorCode: Int) {
-                            executor.shutdown()
-                            val reason = "无障碍截图失败: ${describeScreenshotError(errorCode)}"
-                            Logger.e("KeepAliveAccessibilityService: $reason")
-                            if (continuation.isActive) {
-                                continuation.resume(ScreenshotSaveResult.Failure(reason))
-                            }
-                        }
-                    }
-                )
-            } catch (e: Exception) {
-                executor.shutdown()
-                Logger.e("KeepAliveAccessibilityService: 调用无障碍截图失败 (Error=${e.javaClass.simpleName})")
-                if (continuation.isActive) {
-                    continuation.resume(
-                        ScreenshotSaveResult.Failure(e.message ?: "调用无障碍截图失败")
-                    )
+        awaitScreenshotWithTimeout(targetFile, SCREENSHOT_TIMEOUT_MS) { callback ->
+            takeScreenshot(Display.DEFAULT_DISPLAY, ScreenshotDispatch.callbacks, object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    callback.onSuccess(AndroidScreenshotFrame(screenshot))
                 }
-            }
-        }
 
-    @RequiresApi(Build.VERSION_CODES.R)
-    private fun writeScreenshotResult(
-        screenshot: ScreenshotResult,
-        targetFile: File
-    ): ScreenshotSaveResult {
-        val parent = targetFile.parentFile
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-            return ScreenshotSaveResult.Failure("无法创建目录: ${parent.absolutePath}")
-        }
-
-        val hardwareBuffer = screenshot.hardwareBuffer
-        try {
-            val hardwareBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshot.colorSpace)
-                ?: return ScreenshotSaveResult.Failure("无法读取截图缓冲区")
-            val softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
-            try {
-                FileOutputStream(targetFile).use { output ->
-                    if (!softwareBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
-                        return ScreenshotSaveResult.Failure("PNG 编码失败")
-                    }
+                override fun onFailure(errorCode: Int) {
+                    callback.onFailure("无障碍截图失败: ${describeScreenshotError(errorCode)}")
                 }
-            } finally {
-                softwareBitmap.recycle()
-                hardwareBitmap.recycle()
-            }
-        } finally {
-            hardwareBuffer.close()
+            })
         }
-
-        return ScreenshotSaveResult.Success(targetFile.absolutePath, targetFile.length())
-    }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun describeScreenshotError(errorCode: Int): String {

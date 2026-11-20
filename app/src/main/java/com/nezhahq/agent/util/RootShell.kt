@@ -3,6 +3,9 @@ package com.nezhahq.agent.util
 import android.content.pm.PackageManager
 import android.os.IBinder
 import com.nezhahq.agent.core.security.PrivilegedAccessController
+import com.nezhahq.agent.executor.TerminalPrivilege
+import com.nezhahq.agent.executor.TerminalSignalRunner
+import com.nezhahq.agent.executor.terminalSignalScript
 import com.nezhahq.agent.mcp.privileged.AndroidPrivilegedGateway
 import com.nezhahq.agent.mcp.privileged.PrivilegedHelperAuthority
 import com.nezhahq.agent.mcp.privileged.PrivilegedHelperReconciler
@@ -23,9 +26,9 @@ import rikka.shizuku.ShizukuRemoteProcess
 /**
  * Process-wide privileged-shell boundary.
  *
- * Every su/Shizuku entry point checks the process-local authorization controller. Callers may
- * still choose whether a privileged strategy is useful, but they cannot bypass the authorization
- * decision by invoking a lower-level process API.
+ * New su/Shizuku work checks the process-local authorization controller. A terminal retains only
+ * its original backend's identity-bound KILL capability after revocation, so old process groups
+ * can be retired without reopening general command authorization.
  */
 object RootShell {
     private const val RETRY_COOLDOWN_MS = 30_000L
@@ -36,6 +39,8 @@ object RootShell {
 
     private val managedProcessLock = Any()
     private val managedProcesses = mutableSetOf<ManagedProcess>()
+    // These wrappers must outlive revocation until their verified process groups are cleaned up.
+    private val terminalProcesses = mutableSetOf<TerminalPrivilege>()
     private val backendPolicy = ShellBackendPolicy()
     internal val mcpAuthority by lazy {
         PrivilegedHelperAuthority(AndroidPrivilegedGateway, backendPolicy,
@@ -133,14 +138,16 @@ object RootShell {
         if (!it.timedOut && it.outputComplete) it.output else ""
     }
 
+    /** [input], when given, is streamed to [command]; see [executeIsolatedShellCommand]. */
     internal suspend fun executeIsolatedResult(
         command: String,
-        timeoutMs: Long = DEFAULT_SHELL_TIMEOUT_MS
+        timeoutMs: Long = DEFAULT_SHELL_TIMEOUT_MS,
+        input: File? = null
     ): ShellCommandResult = withContext(Dispatchers.IO) {
         if (!accessController.isEnabled()) return@withContext ShellCommandResult()
         val managed = startManagedShell(workingDirectory = null) ?: return@withContext ShellCommandResult()
         try {
-            executeIsolatedShellCommand(managed.process, command, timeoutMs, managed::close)
+            executeIsolatedShellCommand(managed.process, command, timeoutMs, managed::close, input = input)
         } finally {
             // Covers cancellation before the executor enters its IO context as well.
             managed.close()
@@ -161,24 +168,85 @@ object RootShell {
         return startManagedShell(workingDirectory)
     }
 
+    internal fun startTerminalShell(workingDirectory: File, apk: String): TerminalPrivilege? {
+        if (!accessController.isEnabled()) return null
+        val epoch = authorizationEpoch
+        val policyEpoch = backendPolicy.epoch()
+        val suPath = AndroidPrivilegedGateway.executableSu()
+        val selected = backendPolicy.select(isShizukuAvailable(),
+            runCatching { Shizuku.pingBinder() }.getOrDefault(false), suPath != null, policyEpoch) ?: return null
+        if (!accessController.isEnabled() || epoch != authorizationEpoch) return null
+
+        var process: CapturedProcess? = null
+        try {
+            val expectedUid: Int
+            val launch: () -> CapturedProcess
+            if (selected == ShellBackend.SHIZUKU) {
+                val binder = Shizuku.getBinder() ?: return null
+                expectedUid = Shizuku.getUid()
+                check(expectedUid == 0 || expectedUid == 2000)
+                check(Shizuku.getBinder() === binder && binder.isBinderAlive)
+                val service = IShizukuService.Stub.asInterface(binder)
+                // Keep this exact Binder even if the SDK later switches to another service.
+                launch = {
+                    check(binder.isBinderAlive && service.checkSelfPermission())
+                    CapturedProcess.capture(McpRemoteProcess(service.newProcess(
+                        arrayOf("/system/bin/sh"), null, workingDirectory.absolutePath)))
+                }
+            } else {
+                val path = checkNotNull(suPath)
+                expectedUid = 0
+                launch = { CapturedProcess.capture(ProcessBuilder(path).directory(workingDirectory)
+                    .redirectErrorStream(true).start()) }
+            }
+            process = launch()
+            if (selected == ShellBackend.SU && !verifyRootUid(process)) {
+                backendPolicy.rejectSu(policyEpoch)
+                ShellSession.destroyProcess(process)
+                return null
+            }
+            process.outputStream.apply { write("exec 2>&1\n".toByteArray(Charsets.US_ASCII)); flush() }
+            val terminal = TerminalPrivilege(process, if (selected == ShellBackend.SU) "su" else "shizuku",
+                expectedUid, { accessController.isEnabled() && authorizationEpoch == epoch },
+                signal = { identity, name, timeout ->
+                    TerminalSignalRunner.run(timeout,
+                        "exec 2>&1\n" + terminalSignalScript(identity, name, apk), launch)
+                }, released = { synchronized(authorizationLifecycleLock) { terminalProcesses -= it } })
+            val notify = synchronized(authorizationLifecycleLock) {
+                terminalProcesses += terminal
+                if (!accessController.isEnabled() || epoch != authorizationEpoch) terminal.revoke() else null
+            }
+            // Ownership is returned even if authorization changed during native launch. The owner
+            // receives a revoked, cleanup-only shell instead of losing a late-created process.
+            process = null
+            notify?.invoke()
+            return terminal
+        } catch (failure: Exception) {
+            process?.let(ShellSession::destroyProcess)
+            Logger.e("RootShell: 建立高权限终端失败 (Error=${failure.javaClass.simpleName})")
+            return null
+        }
+    }
+
     /**
      * Opens stdout for one privileged command without buffering the complete result in memory.
      * Closing the stream also destroys and unregisters its backing process.
+     *
+     * The stream carries the command's standard output only. The managed shell merges stderr into
+     * stdout for its text callers, which here would splice a diagnostic such as "Permission denied"
+     * into the bytes of a file being downloaded; the reader detects failure by length instead.
      */
     internal fun openCommandInputStream(command: String): InputStream? {
         val managed = startManagedShell(workingDirectory = null) ?: return null
         return try {
-            managed.process.outputStream.apply {
-                write("exec $command\n".toByteArray(Charsets.UTF_8))
-                flush()
-            }
-            ManagedProcessInputStream(managed)
+            openCommandInput(managed.process, command, managed::close)
         } catch (exception: Exception) {
             managed.close()
             Logger.e("RootShell: 启动流式高权限命令失败 (Error=${exception.javaClass.simpleName})")
             null
         }
     }
+
 
     /** Closes the process and reader executor. A later call to [execute] can start them again. */
     fun shutdown() {
@@ -226,13 +294,14 @@ object RootShell {
             return null
         }
 
+        var captured: ManagedProcess? = null
         return try {
+            val managed = ManagedProcess(launched.process, launched.type).also { captured = it }
             // Shizuku does not expose ProcessBuilder.redirectErrorStream; configure the shell once.
-            launched.process.outputStream.apply {
+            managed.process.outputStream.apply {
                 write("exec 2>&1\n".toByteArray(Charsets.US_ASCII))
                 flush()
             }
-            val managed = ManagedProcess(launched.process, launched.type)
             val registered = synchronized(authorizationLifecycleLock) {
                 if (!accessController.isEnabled() || launched.authorizationEpoch != authorizationEpoch) false else {
                     synchronized(managedProcessLock) { managedProcesses += managed }
@@ -246,7 +315,7 @@ object RootShell {
                 managed
             }
         } catch (exception: Exception) {
-            ShellSession.destroyProcess(launched.process)
+            captured?.close()
             Logger.e("RootShell: 初始化独立高权限 Shell 失败 (Error=${exception.javaClass.simpleName})")
             null
         }
@@ -347,11 +416,14 @@ object RootShell {
         val processes = synchronized(managedProcessLock) {
             managedProcesses.toList().also { managedProcesses.clear() }
         }
-        return LegacyResources(shell, processes)
+        val terminals = terminalProcesses.map { it.revoke() }
+        return LegacyResources(shell, processes, terminals)
     }
 
-    private class LegacyResources(val shell: PersistentShell, val processes: List<ManagedProcess>) {
+    private class LegacyResources(val shell: PersistentShell, val processes: List<ManagedProcess>,
+        val terminals: List<() -> Unit>) {
         fun close() {
+            terminals.forEach { runCatching(it) }
             try { shell.shutdown() }
             finally { processes.forEach { runCatching { it.forceClose() } } }
         }
@@ -411,41 +483,29 @@ object RootShell {
     )
 
     internal class ManagedProcess internal constructor(
-        val process: Process,
+        rawProcess: Process,
         val type: String
     ) : AutoCloseable {
+        val process: CapturedProcess = CapturedProcess.capture(rawProcess)
         private val closed = AtomicBoolean()
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             unregister(this)
-            ShellSession.destroyProcess(process)
+            destroyCapturedProcess()
         }
 
         internal fun forceClose() {
             if (!closed.compareAndSet(false, true)) return
-            ShellSession.destroyProcess(process)
+            destroyCapturedProcess()
+        }
+
+        private fun destroyCapturedProcess() {
+            runCatching { process.destroy() }
+            runCatching { process.closeStreams() }
         }
     }
 
-    private class ManagedProcessInputStream(
-        private val managedProcess: ManagedProcess
-    ) : InputStream() {
-        private val delegate = managedProcess.process.inputStream
-
-        override fun read(): Int = delegate.read()
-
-        override fun read(buffer: ByteArray): Int = delegate.read(buffer)
-
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-            delegate.read(buffer, offset, length)
-
-        override fun available(): Int = delegate.available()
-
-        override fun close() {
-            managedProcess.close()
-        }
-    }
 }
 
 internal enum class ShellBackend {

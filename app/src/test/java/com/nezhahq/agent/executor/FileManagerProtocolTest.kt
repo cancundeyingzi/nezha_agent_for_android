@@ -54,7 +54,7 @@ class FileManagerProtocolTest {
                 expectedOutputFrames = 6,
                 output = output
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -84,7 +84,7 @@ class FileManagerProtocolTest {
             context = ContextWrapper(null),
             streamId = "test-stream",
             openIoStream = cancelledSession(listOf("first", "second")),
-            downloadSourceOverride = source
+            downloads = source
         )
         val session = launch { manager.run() }
 
@@ -119,7 +119,7 @@ class FileManagerProtocolTest {
                     awaitCancellation()
                 }
             },
-            downloadSourceOverride = source
+            downloads = source
         )
         val session = launch { manager.run() }
 

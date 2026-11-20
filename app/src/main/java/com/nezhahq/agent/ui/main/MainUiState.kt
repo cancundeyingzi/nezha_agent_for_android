@@ -7,6 +7,7 @@ import com.nezhahq.agent.core.model.KeepAliveSettings
 import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.grpc.GrpcConnectionState
 import com.nezhahq.agent.simulator.SimulatorRunState
+import com.nezhahq.agent.service.AgentStopState
 import com.nezhahq.agent.util.LocalDiagnosticState
 import com.nezhahq.agent.util.PermissionChecker
 
@@ -51,6 +52,7 @@ data class UiConfigurationState(
 data class PendingStart(val requestId: Long, val configurationVersion: Long)
 
 data class RunControlState(
+    val stop: AgentStopState = AgentStopState(),
     val savingStart: Boolean = false,
     val pendingStart: PendingStart? = null,
     val showAutoStartPrompt: Boolean = false,

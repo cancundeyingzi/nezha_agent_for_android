@@ -6,6 +6,7 @@ import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.ui.UiEvents
 import com.nezhahq.agent.ui.UiEvent
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -19,6 +20,31 @@ import java.util.concurrent.TimeUnit
 
 class RunControlControllerTest {
     @get:Rule val silentLogger = SilentLoggerRule()
+
+    @Test fun stopReportsCompletionOnlyAfterCleanupAndBlocksStartsInTheMeantime() = runBlocking {
+        val events = UiEvents()
+        val configuration = readyConfiguration()
+        val platform = ControllerPlatform()
+        val session = platform.lifecycle.onCreated()
+        val run = RunControlController(configuration, platform, events, this)
+        run.stop()
+        run.stop()
+        assertEquals(1, platform.stops)
+        assertEquals(com.nezhahq.agent.service.AgentStopPhase.STOPPING, run.state.value.stop.phase)
+        run.start(true)
+        assertEquals(0, platform.starts)
+        events.send("before-cleanup")
+        val before = withTimeout(5_000) { events.flow.takeWhile { it != UiEvent.Message("before-cleanup") }.toList() }
+        assertFalse(before.contains(UiEvent.Message("后台探针服务已停止")))
+        assertTrue(before.contains(UiEvent.Message("正在停止探针…")))
+        val replacement = RunControlController(configuration, platform, UiEvents(), this)
+        assertTrue(replacement.state.value.stop.blocksStart)
+        platform.lifecycle.onDestroyed(session) {}
+        withTimeout(5_000) { run.state.first { it.stop.phase == com.nezhahq.agent.service.AgentStopPhase.STOPPED } }
+        events.send("after-cleanup")
+        val after = withTimeout(5_000) { events.flow.takeWhile { it != UiEvent.Message("after-cleanup") }.toList() }
+        assertEquals(listOf(UiEvent.Message("后台探针服务已停止")), after)
+    }
 
     @Test fun notificationIntentWaitsForItsMatchingResultAndStartsAtMostOnce() = runBlocking {
         val configuration = readyConfiguration()
@@ -139,7 +165,7 @@ class RunControlControllerTest {
         val run = RunControlController(configuration, platform, UiEvents(), this)
         run.capabilityChanged(RemoteCapability.SHELL, true)
         configuration.awaitIdle()
-        assertEquals(1, platform.refreshes)
+        assertTrue(configuration.state.value.capabilities.shellEnabled)
         run.keepAliveAudioChanged(true)
         configuration.awaitIdle()
         assertTrue(configuration.state.value.tools.audio)
@@ -149,11 +175,10 @@ class RunControlControllerTest {
         assertEquals(0, platform.stops)
     }
 
-    @Test fun platformFailureAfterDurableSaveKeepsStorageAvailable() = runBlocking {
+    @Test fun platformStartFailureAfterDurableSaveKeepsStorageAvailable() = runBlocking {
         val configuration = readyConfiguration()
         val platform = ControllerPlatform().apply {
             startAction = { throw IllegalStateException("foreground service unavailable") }
-            refreshAction = { throw IllegalStateException("refresh unavailable") }
         }
         val run = RunControlController(configuration, platform, UiEvents(), this)
         run.start(true)
@@ -162,11 +187,6 @@ class RunControlControllerTest {
         assertNull(configuration.state.value.storageError)
         assertNull(run.state.value.pendingStart)
         assertEquals(0, platform.starts)
-        run.capabilityChanged(RemoteCapability.SHELL, true)
-        configuration.awaitIdle()
-        assertEquals(StorageStatus.READY, configuration.state.value.storageStatus)
-        assertTrue(configuration.state.value.capabilities.shellEnabled)
-        assertEquals(0, platform.refreshes)
     }
 
     @Test fun latePermissionResultDuringAnotherWriteClearsIntentWithoutLaunchingOrQueuing() = runBlocking {

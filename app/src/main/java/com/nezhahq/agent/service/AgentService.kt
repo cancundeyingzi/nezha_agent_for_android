@@ -12,7 +12,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import com.nezhahq.agent.R
 import com.nezhahq.agent.appContainer
 import com.nezhahq.agent.mcp.transport.hasPendingHelperShutdown
@@ -63,6 +62,9 @@ class AgentService : Service() {
 
     private lateinit var runtimeController: AgentRuntimeController
     private lateinit var commandProcessor: AgentConfigCommandProcessor
+    private lateinit var lifecycle: AgentServiceLifecycle
+    private lateinit var session: AgentServiceLifecycle.Session
+    private var acceptedCommand = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -71,6 +73,8 @@ class AgentService : Service() {
         AgentServiceRunningState.onCreated()
         // Built before startForeground so onDestroy always finds initialized collaborators.
         val container = applicationContext.appContainer
+        lifecycle = container.agentLifecycle
+        session = lifecycle.onCreated()
         val connectionState = container.connectionState
         runtimeController = AgentRuntimeController(
             factory = AgentRuntimeFactory { config ->
@@ -107,7 +111,7 @@ class AgentService : Service() {
                 Logger.e("AgentService: 重载被拒绝，继续使用当前连接", failure)
                 updateNotification("重载失败，继续使用当前连接")
             },
-            awaitPreviousShutdown = SHUTDOWN_GATE::awaitIdle,
+            awaitPreviousShutdown = lifecycle::awaitPreviousShutdown,
             stopForUnusableConfiguration = { stopSelf() }
         )
         createNotificationChannel()
@@ -115,6 +119,13 @@ class AgentService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val commandId = intent?.getLongExtra(EXTRA_COMMAND_ID, 0L)
+        if (!lifecycle.acceptsCommand(session, commandId)) {
+            if (acceptedCommand) return START_STICKY
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        acceptedCommand = true
         val decision = AgentServiceCommandPolicy.decide(intent?.action)
         when (decision.command) {
             AgentServiceCommand.START_OR_RELOAD,
@@ -127,7 +138,7 @@ class AgentService : Service() {
     }
 
     /**
-     * Hands teardown to [SHUTDOWN_GATE] instead of blocking the main thread.
+     * Hands teardown to the application lifecycle owner instead of blocking the main thread.
      *
      * Joining stream sessions can take arbitrarily long because their socket reads do not observe
      * coroutine cancellation; the gate keeps the next runtime from starting until this finishes.
@@ -144,7 +155,7 @@ class AgentService : Service() {
         val controller = runtimeController
         val scope = commandScope
         processor.cancel()
-        SHUTDOWN_GATE.submit {
+        lifecycle.onDestroyed(session) {
             try {
                 processor.close()
                 controller.stop()
@@ -205,11 +216,7 @@ class AgentService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "nezha_agent_service"
         private const val NOTIFICATION_ID = 1001
         private const val MILLIS_PER_SECOND = 1_000L
-
-        /** Outlives any single service instance so a restart waits for the previous teardown. */
-        private val SHUTDOWN_GATE = RuntimeShutdownGate { failure ->
-            Logger.e("AgentService: 停机清理未完成，阻止新连接并退避重试", failure)
-        }
+        private const val EXTRA_COMMAND_ID = "com.nezhahq.agent.extra.COMMAND_ID"
 
         fun startOrReload(context: Context) = send(context, ACTION_START_OR_RELOAD)
 
@@ -220,17 +227,18 @@ class AgentService : Service() {
          * picks the grants up from storage.
          */
         fun requestCapabilityRefreshIfRunning(context: Context): Boolean =
-            sendIfRunning(context, ACTION_REFRESH_CAPABILITIES)
+            send(context, ACTION_REFRESH_CAPABILITIES, requireRunning = true)
 
-        private fun sendIfRunning(context: Context, action: String): Boolean {
-            if (!AgentServiceRunningState.canRequestReload()) return false
-            send(context, action)
-            return true
-        }
-
-        private fun send(context: Context, action: String) {
-            val intent = Intent(context, AgentService::class.java).setAction(action)
-            ContextCompat.startForegroundService(context, intent)
-        }
+        private fun send(context: Context, action: String, requireRunning: Boolean = false): Boolean =
+            context.appContainer.agentLifecycle.start(requireRunning) { commandId ->
+                val intent = Intent(context, AgentService::class.java).setAction(action)
+                    .putExtra(EXTRA_COMMAND_ID, commandId)
+                val component = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                component != null
+            }
     }
 }

@@ -28,6 +28,33 @@ class NetworkSpeedSamplerTest {
     }
 
     @Test
+    fun `interface changes preserve traffic from continuously observed counters`() {
+        val sampler = NetworkSpeedSampler()
+        sampler.sample(interfaces("wlan0" to InterfaceTraffic(100L, 200L)), 1_000L)
+
+        val joined = sampler.sample(interfaces(
+            "wlan0" to InterfaceTraffic(120L, 240L),
+            "eth0" to InterfaceTraffic(9_000L, 9_000L)
+        ), 2_000L)
+        assertEquals(NetworkSample(TrafficSnapshot(120L, 240L), 20L, 40L), joined)
+
+        val removed = sampler.sample(interfaces("wlan0" to InterfaceTraffic(140L, 280L)), 3_000L)
+        assertEquals(NetworkSample(TrafficSnapshot(140L, 280L), 20L, 40L), removed)
+
+        val reset = sampler.sample(interfaces("wlan0" to InterfaceTraffic(5L, 325L)), 4_000L)
+        assertEquals(NetworkSample(TrafficSnapshot(140L, 325L), 0L, 45L), reset)
+    }
+
+    @Test
+    fun `a previously unsupported direction starts a new baseline`() {
+        val sampler = NetworkSpeedSampler()
+        val ethernet = "eth0" to InterfaceTraffic(1L, 1L)
+        sampler.sample(interfaces("wlan0" to InterfaceTraffic(null, 100L), ethernet), 1_000L)
+        val recovered = sampler.sample(interfaces("wlan0" to InterfaceTraffic(50L, 110L), ethernet), 2_000L)
+        assertEquals(NetworkSample(TrafficSnapshot(1L, 111L), 0L, 10L), recovered)
+    }
+
+    @Test
     fun `counter source switch establishes a new baseline`() {
         val sampler = NetworkSpeedSampler()
         sampler.sample(reading(1_000L, 2_000L), 1_000L)
@@ -79,11 +106,11 @@ class NetworkSpeedSamplerTest {
             TrafficSource.PRIVILEGED_PROC_NET_DEV,
             TrafficSource.TOTAL_TRAFFIC_STATS
         )
-        val reader: (TrafficSource) -> TrafficSnapshot? = { source ->
+        val reader: (TrafficSource) -> TrafficCounters? = { source ->
             when (source) {
                 TrafficSource.PRIVILEGED_PROC_NET_DEV ->
-                    if (privilegedAvailable) TrafficSnapshot(10L, 20L) else null
-                else -> TrafficSnapshot(100L, 200L)
+                    if (privilegedAvailable) TrafficCounters(TrafficSnapshot(10L, 20L)) else null
+                else -> TrafficCounters(TrafficSnapshot(100L, 200L))
             }
         }
 
@@ -101,9 +128,9 @@ class NetworkSpeedSamplerTest {
             TrafficSource.PRIVILEGED_PROC_NET_DEV,
             TrafficSource.TOTAL_TRAFFIC_STATS
         )
-        val reader: (TrafficSource) -> TrafficSnapshot? = { source ->
+        val reader: (TrafficSource) -> TrafficCounters? = { source ->
             if (source == TrafficSource.PRIVILEGED_PROC_NET_DEV && !privilegedAvailable) null
-            else TrafficSnapshot(10L, 20L)
+            else TrafficCounters(TrafficSnapshot(10L, 20L))
         }
 
         assertEquals(TrafficSource.TOTAL_TRAFFIC_STATS, selector.read(candidates, reader)?.source)
@@ -115,5 +142,9 @@ class NetworkSpeedSamplerTest {
         rx: Long,
         tx: Long,
         source: TrafficSource = TrafficSource.PRIVILEGED_PROC_NET_DEV
-    ) = TrafficReading(TrafficSnapshot(rx, tx), source)
+    ) = TrafficReading(TrafficCounters(TrafficSnapshot(rx, tx)), source)
+
+    private fun interfaces(vararg entries: Pair<String, InterfaceTraffic>) = TrafficReading(
+        checkNotNull(interfaceTrafficCounters(entries.toMap())), TrafficSource.PRIVILEGED_PROC_NET_DEV
+    )
 }

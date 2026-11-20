@@ -53,6 +53,12 @@ data class RemoteCapabilities(
         RemoteCapability.FILE_MANAGER -> fileManagerEnabled
         RemoteCapability.NAT -> natEnabled
     }
+
+    fun withCapability(capability: RemoteCapability, enabled: Boolean): RemoteCapabilities = when (capability) {
+        RemoteCapability.SHELL -> copy(shellEnabled = enabled)
+        RemoteCapability.FILE_MANAGER -> copy(fileManagerEnabled = enabled)
+        RemoteCapability.NAT -> copy(natEnabled = enabled)
+    }
 }
 
 enum class RemoteCapability {

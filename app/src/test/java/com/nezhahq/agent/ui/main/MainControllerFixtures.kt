@@ -23,6 +23,7 @@ internal class ControllerRepository : ConfigRepository {
     )
     @Volatile var status = StorageStatus.READY
     @Volatile var resetSucceeds = true
+    var initializeHook: (() -> StorageStatus)? = null
     var saveConnectionHook: () -> Result<Unit> = { Result.success(Unit) }
     var saveSimulatorHook: () -> Result<Unit> = { Result.success(Unit) }
     var saveToolsHook: () -> Result<Unit> = { Result.success(Unit) }
@@ -30,7 +31,7 @@ internal class ControllerRepository : ConfigRepository {
     val writes = AtomicInteger()
     val resets = AtomicInteger()
     override fun storageStatus() = status
-    override fun initializeStorage(retry: Boolean) = status
+    override fun initializeStorage(retry: Boolean) = initializeHook?.invoke() ?: status
     override fun resetStorage(): Boolean {
         resets.incrementAndGet()
         if (resetSucceeds) { snapshot = ConfigurationSnapshot.DEFAULTS.copy(status = StorageStatus.READY); status = StorageStatus.READY }
@@ -68,15 +69,14 @@ internal class ControllerRepository : ConfigRepository {
 }
 
 internal class ControllerPlatform(override val sdkInt: Int = 35) : RunControlPlatform, ConnectionSettingsPlatform {
+    val lifecycle = com.nezhahq.agent.service.AgentServiceLifecycle()
+    override val agentStopState get() = lifecycle.state
     var starts = 0
     var stops = 0
-    var refreshes = 0
     var startAction: () -> Unit = {}
-    var refreshAction: () -> Unit = {}
     var clipboard = ""
     override fun startAgent() { startAction(); starts++ }
-    override fun stopAgent() { stops++ }
-    override fun refreshCapabilities() { refreshAction(); refreshes++ }
+    override fun stopAgent() = lifecycle.requestStop { stops++ }
     override fun readClipboard(maxChars: Int) = clipboard.take(maxChars)
     override fun requestShizukuPermission(requestCode: Int) = ShizukuRequestStatus("waiting")
     override suspend fun readPermissions(autoStartEnabled: Boolean): List<PermissionChecker.PermissionItem> = emptyList()

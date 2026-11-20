@@ -330,7 +330,7 @@ class LineDisciplineTest {
 
     /** Feeds [text] one byte at a time, exactly as `TerminalManager.handleInput` does. */
     private fun LineDiscipline.type(text: String): List<LineDisciplineEffect> =
-        text.flatMap { onByte(it.code.toByte()) }
+        text.toByteArray(Charsets.UTF_8).flatMap(::onByte)
 
     private fun assertTranslated(input: String, expected: String) {
         val bytes = input.toByteArray()

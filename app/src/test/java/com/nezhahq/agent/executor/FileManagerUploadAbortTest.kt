@@ -64,7 +64,7 @@ class FileManagerUploadAbortTest {
                 expectedOutputFrames = 2,
                 output = output
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -94,7 +94,7 @@ class FileManagerUploadAbortTest {
                 expectedOutputFrames = 2,
                 output = output
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -129,7 +129,7 @@ class FileManagerUploadAbortTest {
                 expectedOutputFrames = 2,
                 output = output
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -167,7 +167,7 @@ class FileManagerUploadAbortTest {
                     expectedOutputFrames = 2,
                     output = output
                 ),
-                downloadSourceOverride = source
+                downloads = source
             )
 
             withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -200,7 +200,7 @@ class FileManagerUploadAbortTest {
                 output = output,
                 delayBeforeResidualMillis = 3_100
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -231,7 +231,8 @@ class FileManagerUploadAbortTest {
                     expectedOutputFrames = 2,
                     output = output
                 ),
-                downloadSourceOverride = MapDownloadSource(emptyMap())
+                downloads = MapDownloadSource(emptyMap()),
+                uploads = hostUploadWriter()
             )
 
             withTimeout(TEST_TIMEOUT_MS) { manager.run() }

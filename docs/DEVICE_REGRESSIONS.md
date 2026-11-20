@@ -12,18 +12,23 @@ JDK 17、Android SDK 35 下执行：
 
 ```powershell
 .\gradlew.bat :app:assembleR1test :app:assembleR1testAndroidTest
-.\gradlew.bat :app:connectedR1testAndroidTest
+python scripts/write-ci-metadata.py build/ci-evidence/run.json
+python scripts/device-artifacts.py prepare build/device-apks
 ```
 
-只连接用于回归的模拟器。CI 在独立的 API 23 `default/x86_64` 和 API 35 `google_apis/x86_64` 模拟器上执行 [设备回归脚本](../scripts/run-device-regressions.sh)。保留每次运行提交号、Android API/镜像标识、Junit XML/HTML、实际安装的目标与测试 APK、对应 R8 mapping。失败时另外保存 logcat 和屏幕截图。测试中只使用合成数据。
+随后在 Bash 中执行 `bash scripts/run-device-regressions.sh`；Windows Git Bash 可设置 `PYTHON_BIN=python`，并将 Android SDK 的 `platform-tools` 加入 PATH。脚本只安装已构建的 APK，不调用 Gradle。只连接用于回归的模拟器。CI 在独立的 API 23 `default/x86_64` 和 API 35 `google_apis/x86_64` 模拟器上执行 [设备回归脚本](../scripts/run-device-regressions.sh)。保留每次运行提交号、Android API/镜像标识、JUnit XML、原始 instrumentation 输出、实际安装的目标与测试 APK、对应 R8 mapping。失败时另外保存 logcat 和屏幕截图。测试中只使用合成数据。
 
-CI 启用 AGP 的 `android.injected.androidTest.leaveApksInstalledAfterRun`，先取回应用专属外部目录的逐项失败证据，再卸载两个隔离测试包；API 23 不依赖 UTP 的 additionalTestOutput 支持。运行开始也仅卸载这两个包，避免旧截图混入，不清理其他应用或整台设备。
+主任务在同一次构建中生成目标和仪器 APK，上传 `device-apks-<commit>-<run_id>-<run_attempt>`，并输出上传步骤返回的 `artifact-id` 和生产者构建尝试次数。设备任务通过 `needs.test.outputs` 按 ID 下载该产物，安装前校验两个 APK 的 SHA-256、提交、工作流运行 ID 和生产者尝试次数。只重跑失败设备任务时继续使用成功主任务的原产物；重跑主任务时使用其新输出，不根据消费者的尝试次数重新拼接下载名称。清单、APK 和目标 mapping 一并归档，设备任务不重新构建 APK。
+
+CI 的 `DEVICE_BUILD_ARTIFACT_ID` 和 `DEVICE_BUILD_ATTEMPT` 来自主任务输出；缺失或无效时在下载和安装前拒绝继续。`apk-verification.json` 分别记录已选产物及生产者信息、设备任务本次的运行 ID/尝试次数和校验过的 APK 摘要；本地执行不要求 GitHub 产物 ID，仍校验提交和 APK 字节内容。
+
+脚本先取回应用专属外部目录的逐项失败证据，再卸载两个隔离测试包；API 23 不依赖 UTP 的 additionalTestOutput 支持。运行开始也仅卸载这两个包，避免旧截图混入，不清理其他应用或整台设备。JUnit 失败、runner 崩溃、fixture 清理失败、零执行、测试流不完整及宿主超时均使任务失败，即使 adb 返回 0 也不会误报成功。
 
 宿主每次在 `build/device-evidence/run-<随机后缀>/` 建立独立目录，本轮 `run.txt`、取回的逐项失败文件、失败 logcat 和截图均写入该目录。已有运行目录完整保留，CI 继续归档整个 `build/device-evidence/`，避免复跑时把旧失败证据与新运行信息混装。
 
 脚本在任何卸载前要求只连接一台状态为 `device` 的 `emulator-*`，随后固定该 serial。连接真机、多个设备或离线设备时直接拒绝执行包修改。
 
-CI 产物名称为 `device-api-<API>-<commit>`；报告与 APK 必须来自同一产物。单独通过 JVM 测试、生成 APK 或存在旧报告，都不能作为本次设备回归通过的证据。本文件说明执行范围；具体通过状态以对应提交的本次仪器结果为准。
+CI 产物名称为 `device-api-<API>-<commit>-<run_id>-<run_attempt>`；报告与 APK 必须来自同一产物。单独通过 JVM 测试、生成 APK 或存在旧报告，都不能作为本次设备回归通过的证据。本文件说明执行范围；具体通过状态以对应提交的本次仪器结果为准。
 
 单项 JUnit 用例限时 60 秒；CI 的设备命令另设 15 分钟总时限，覆盖尚未进入 JUnit 的 runner/UTP 启动故障，超时仍执行证据收集。测试运行器会检查 fixture 是否初始化，并在清理异常时继续报告结果。`tracing:1.1.0` 仅加入 `r1test`，满足 AndroidJUnitRunner 1.6.2 的实际 API 调用；正式 release 仍由原有传递依赖选择 tracing 版本。
 
@@ -38,8 +43,13 @@ API 23 的首次旋转回归发现 Shizuku 13.1.5 注销监听器使用 `java.ut
 | 通知权限 Host | 真实 Activity 重建及 Bundle 恢复后，等待中的请求不重复发起；新 Registry 按重建前的请求码返回实际发起 ID；重复结果不重复交付；旧意图停止并创建后继意图后，旧结果仍携旧 ID，后继请求随后独立发起 | `r1test` 专用、非导出的 Activity 运行生产 Host 叶子逻辑；可控 Registry 延迟结果，不请求系统权限弹窗；API 23、35 均验证 AndroidX 路由 |
 | 配置存储 | Android Keystore AES-GCM、Android DataStore 写入与关闭重开；旧明文和真实 EncryptedSharedPreferences 迁移；`.bak` 备份优先且旧加密源字节保持；密钥或目标丢失不自动重建；显式重置恢复 | 独立文件、SharedPreferences 名称和 Keystore alias，合成密钥内容 |
 | 上传 | 接收部分数据后取消，目标不被覆盖，临时文件和会话工作结束 | 真实应用沙箱文件，受控 IOStream |
-| 上传结果和空目录 | 真实 Shell 的成功、非零退出与超时；同长度只读旧文件导致实际 `cp` 失败时返回错误；Java 和 Shell 均返回原路径的空列表 | 测试注入普通 UID 的 `sh`，通过生产结构化执行器和 FileManager；不申请 Root/Shizuku 权限，不代替其授权链验收 |
+| 上传启动顺序 | 暂停残留清理时尚无连接、网络注册及任务接收；放行后立即分块上传，新缓存与目标内容完整；清理中取消启动不遗留连接和任务 | 真实 Runtime、Controller、TaskDispatcher 与 FileManager，受控 Dashboard gRPC，独立应用缓存目录 |
+| 上传结果和空目录 | 真实 Shell 的成功、非零退出与超时；普通及 Shell 路径原子替换并保留属主、权限、SELinux 标签；私有路径规范化、已有及悬空的相对/绝对链接、引号/中文/尾随换行路径；新建多级目录；链接循环、缺失父目录及 `missing/../target` 拒绝且原目标/链接保持；规范化部分输出后失败仍拒绝保存；二进制 stdin、不完整输入保留旧文件；提交时目标变成目录返回错误；空目录保留原路径 | 普通 UID 的真实 `sh` 运行生产保存脚本、固定规范化/系统调用入口与执行器；不申请 Root/Shizuku 权限，不代替其授权链验收 |
+| 下载完整性 | 真实 Shell 的 stderr 不进入文件；输出完整但退出非零时最后一块不发送；失败后不处理后续下载 | 合成文件与受控 IOStream，普通 UID 的真实 `sh` 使用生产命令流和退出验证 |
+| 传统终端 | 静默命令、慢输出、工作目录、退出码与位置参数；stdout/stderr 持久重定向后继续执行；前台进程和内建循环的 SIGINT 及后续请求；模拟信号网关失效时保留真实进程与配额，恢复后清理；撤权拒绝新命令并回收已绑定进程组，注销后可创建替代终端 | 生产终端后端、固定系统调用入口与真实普通 UID `sh`，独立进程会话；授权及网关拒绝为可控适配器，不连接面板、不申请 Root/Shizuku |
 | HTTP 与可选 GeoIP | GeoIP 持续等待时 Runtime 仍获得状态回执并发起真实 HTTP 探测；响应头未返回时 `Runtime.stop()` 在 3 秒内完成，HTTP 对端关闭且 GeoIP 任务退出 | Dashboard 的 gRPC ClientCall 为受控响应，HTTP 使用真实回环 socket；平台采集和生产 Runtime/调度/执行/停止路径正常运行 |
+| TCP / NAT 建连 | 两代真实 Runtime 的 DNS 尚未返回时均可停止，迟到解析不创建连接；实际 TCP 探测及 NAT 回环连接在取消时释放 Socket | 可控阻塞 DNS、真实 Runtime/TaskExecutor/NatManager 与回环 Socket；仅替代 Dashboard 响应和 DNS，不连接公网目标 |
+| 截图资源 | 成功 PNG、目录失败、Bitmap 转换/编码/IO 异常释放真实缓冲区与位图；晚到、重复和取消交接；阻塞提交时等待仍可超时且禁止并发 Root 兜底 | API 30+ 合成 8×8 HardwareBuffer、真实 Bitmap/PNG/沙箱文件；不启用无障碍权限，不截取屏幕；API 23 发现阶段不依赖现代图形类型 |
 | 传统任务解析 | 默认 Android `JSONObject` 解析 terminal/NAT/file；非法 JSON、StreamID UTF-8 超长、非法/超长 NAT Host、重复 StreamID 和配额超限产生失败结果；取消后配额归零 | 合成任务，执行器仅登记并等待取消，不启动真实终端、不转发流量、不连接面板 |
 | MCP 普通权限 helper | 由生产 launcher 经 `app_process` 加载 R8 后的入口；命令、应用 UID、文件读往返及清理；HELLO 接纳前取消；真实 PID 从 `/proc` 消失，API 23 三根原始 FD 关闭；API 35 列举，API 23 明确拒绝不支持的有界列举 | 独立沙箱目录；测试返回未包装的原始 Process，不直接引用或反射 helper 入口类 |
 | 权限边界 | 注入 adapter 模拟 Root 开关撤销、Shizuku 即时拒绝/Binder 替换；已登记普通 UID 进程退出、旧许可失效且不回退 Root | **模拟授权边界**，不会申请 Root 或 Shizuku 权限 |
@@ -52,11 +62,29 @@ API 23 的旧 Java ProcessManager 只等待原进程组，已隔离 helper 留�
 
 需要观察旧回收线程 CPU 时，可显式设置仪器参数 `helperObservationMillis`（0–5000，默认 0）。仅该诊断路径会在 helper 已运行后启动并回收一个同组短进程，再保留有界观察窗口；常规 CI 不加入这个等待。
 
+## 2026-11-14 架构修复工作区验证
+
+以下结果对应本次未提交工作区（基线 HEAD `7dbbe36`），包含终端撤权清理、上传启动清理、DNS/TCP 总期限和截图资源释放，以及设备实测发现的 API 23 子进程回收与跨版本符号链接解析修复。两个版本均安装 `build/architecture-device-apks-accepted` 中同一对 R8 优化 APK；完整原始输出、JUnit 和 APK 来源信息保存在各自证据目录。
+
+| 检查 | 最终结果 | 本地证据 |
+| --- | --- | --- |
+| core JVM | 40 项通过，实际重新执行 | `core/build/reports/tests/test/index.html` |
+| app JVM | 848 项通过，实际重新执行 | `app/build/reports/tests/testDebugUnitTest/index.html` |
+| Release lint | 0 错误、16 警告、4 提示 | `app/build/reports/lint-results-release.html` |
+| Release 与 R1 目标/仪器 APK | 构建成功；R8/L8 检查完成 | `build/architecture-validation-accepted.log` |
+| API 23，google_apis/x86_64 | 45 项通过；9 项 API 30+ 截图用例在发现阶段按版本排除 | `build/device-evidence/run-YBUWh4SP/` |
+| API 35，google_apis/x86_64 | 同一 APK 完整复跑 54 项通过 | `build/device-evidence/run-XGlYktcB/` |
+| CI 辅助脚本 | 11 项通过，包含 Git Bash 执行路径 | `python -B -m unittest discover -s scripts/tests -v` |
+
+API 35 的一次此前尝试在既有 `finishingBackgroundActivityLeavesTheForegroundServiceRunningUntilExplicitStop` 用例中出现 Compose LazyColumn `IndexOutOfBoundsException: Index 5, size 5`，导致测试进程中断；同一 APK 再次完整执行未复现。该次记录保留在 `build/device-evidence/run-kPHaVlus/`，原因尚未定位，本次没有修改日志列表 UI，也不以复跑通过宣称该观察已经修复。
+
+本次设备验证使用隔离包、普通应用 UID、受控 gRPC/DNS 和合成截图缓冲区；真实 Root/Shizuku 授权链仍属于下面的真机验收范围。
+
 ## 仍需真机验收
 
 以下项目不能由上述模拟授权 adapter 或普通模拟器替代：
 
-1. SukiSU 授权管理器撤权：helper/命令运行中撤销授权，检查新请求拒绝、既有资源退出证明、恢复授权后受控清理。记录管理器和内核版本。
+1. SukiSU 授权管理器撤权：helper/命令运行中撤销授权，检查新请求拒绝、既有资源退出证明、恢复授权后受控清理。另验运行中关闭应用内 Root 模式并重载，旧终端可通过固定清理能力退出，新运行时使用普通权限。记录管理器和内核版本。
 2. Shizuku 管理器撤权、服务死亡、重新启动与 Binder 替换：检查旧许可失效、无 `su` 回退、恢复后才重新授权。记录 Shizuku 版本及启动方式。
 3. 应用进程死亡与系统重启后的恢复，以及不同厂商的后台限制、Doze、通知权限拒绝和电池策略。自动化中的同进程 Service 重建、Activity 旋转不能代表这些场景。
 4. 真实硬件 Keystore 的密钥失效/设备凭据变化，以及外部存储/FUSE、VPN、悬浮窗和无障碍功能的厂商差异。

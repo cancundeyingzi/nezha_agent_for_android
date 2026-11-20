@@ -51,12 +51,33 @@
 -keep,allowobfuscation class com.nezhahq.agent.util.LegacyConfigurationOperations { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.LegacyPlaintextConfiguration { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.executor.FileManager { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.PrivilegedFileShell { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.PrivilegedFileShell$DefaultImpls { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.DownloadFileSource { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.DownloadFileSource$DefaultImpls { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.ShellDownloadSource { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.util.CommandInputStream { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.util.CommandInputStreamKt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.UploadTargetWriter { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.UploadTargetWriterKt { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.TerminalShell { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.ProcessTerminalShell { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalPrivilege { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.TerminalProcessExitProof { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalShellKt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalSessionOwner { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalShutdownPendingException { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.LegacyProcessMainKt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalIdentity { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalProtocolKt { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.ShellBackendPolicy { public *; }
 # Exact cross-APK ABI used by the file and runtime cancellation regressions.
 -keep,allowobfuscation class com.nezhahq.agent.util.IsolatedShellCommandKt { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.ShellCommandResult { public *; }
 -keep,allowobfuscation interface com.nezhahq.agent.grpc.GrpcConnection { public *; }
 -keep,allowobfuscation enum com.nezhahq.agent.grpc.GrpcTransportMode { *; }
+# Exact constructor used to inject controlled DNS into the real runtime cancellation regression.
+-keep,allowobfuscation class com.nezhahq.agent.util.TcpConnector { public <init>(...); }
 
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.ApplicationHelperLauncher { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.McpHelperTransport { public *; }
@@ -77,7 +98,16 @@
 # Exact immutable state getters used by AndroidLifecycleRegressionTest.
 -keep,allowobfuscation class com.nezhahq.agent.ui.main.MainUiState {
     public com.nezhahq.agent.ui.main.UiConfigurationState getConfiguration();
+    public com.nezhahq.agent.ui.main.RunControlState getRun();
 }
+-keep,allowobfuscation class com.nezhahq.agent.ui.main.RunControlState {
+    public com.nezhahq.agent.service.AgentStopState getStop();
+}
+-keep,allowobfuscation class com.nezhahq.agent.service.AgentStopState {
+    public com.nezhahq.agent.service.AgentStopPhase getPhase();
+    public boolean getBlocksStart();
+}
+-keep,allowobfuscation enum com.nezhahq.agent.service.AgentStopPhase { *; }
 -keep,allowobfuscation class com.nezhahq.agent.ui.main.UiConfigurationState {
     public boolean getLoading();
     public com.nezhahq.agent.ui.main.ConnectionFields getConnection();

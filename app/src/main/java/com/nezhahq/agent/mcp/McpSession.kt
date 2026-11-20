@@ -101,18 +101,22 @@ internal class McpSession(
     }
 
     /** Cancel only disabled backend children. Never wait for result budgets or the network here. */
-    suspend fun revokeDisabled(updated: RemoteCapabilities) {
-        val children = synchronized(lock) {
-            entries.mapNotNull { entry ->
-                if (entry.published) return@mapNotNull null
-                McpPolicy.denial(entry.task.type, updated)?.let { denial ->
-                    if (entry.revoked == null) entry.revoked = denial
-                    entry.child
-                }
-            }
-        }
+    suspend fun revokeDisabled(readGrants: () -> RemoteCapabilities) {
+        val children = markDisabled(readGrants)
         children.forEach(Job::cancel)
         children.joinAll()
+    }
+
+    /** Mark before a subsequent grant can be published, even if cleanup must run asynchronously. */
+    fun markDisabled(readGrants: () -> RemoteCapabilities): List<Job> = synchronized(lock) {
+        val updated = readGrants()
+        entries.mapNotNull { entry ->
+            if (entry.published) return@mapNotNull null
+            McpPolicy.denial(entry.task.type, updated)?.let { denial ->
+                if (entry.revoked == null) entry.revoked = denial
+                entry.child
+            }
+        }
     }
 
     private suspend fun coordinate(entry: Entry) {

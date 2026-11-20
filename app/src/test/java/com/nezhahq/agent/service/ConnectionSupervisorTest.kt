@@ -29,6 +29,24 @@ import proto.Nezha.Receipt
 class ConnectionSupervisorTest {
     @get:Rule val logger = SilentLoggerRule()
 
+    @Test fun grpcStatusCancellationDuringShutdownDoesNotDisconnectOrPublishReconnect() = runBlocking {
+        val connection = RuntimeTestConnection().apply { connect() }
+        val entered = CompletableDeferred<Unit>()
+        val states = mutableListOf<GrpcConnectionState>()
+        val supervisor = ConnectionSupervisor(connection, { state, _ -> states += state },
+            reportInitial = {
+                entered.complete(Unit)
+                try { awaitCancellation() } finally { throw Status.CANCELLED.asException() }
+            },
+            reportState = { _, _ -> fail("cancelled handshake must not report state") },
+            dispatchTasks = { fail("cancelled handshake must not dispatch tasks") })
+        val running = launch { supervisor.run() }
+        withTimeout(5_000) { entered.await(); running.cancelAndJoin() }
+        assertEquals(0, connection.disconnects)
+        assertEquals(1, connection.connects)
+        assertEquals(listOf(GrpcConnectionState.CONNECTING), states)
+    }
+
     @Test fun geoIpTimeoutAndFailuresNeverPreventOnlineOrRestartTheHealthyStreams() = runBlocking {
         val parent = Job(coroutineContext[Job])
         val scope = CoroutineScope(coroutineContext + parent)

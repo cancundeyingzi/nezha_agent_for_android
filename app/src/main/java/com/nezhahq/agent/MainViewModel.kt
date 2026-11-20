@@ -28,7 +28,8 @@ class MainViewModel(application: Application, repository: ConfigRepository) : Vi
     private val uiEvents = UiEvents()
     val events = uiEvents.flow
     private val platform = AndroidMainPlatform(application, uiEvents)
-    private val configuration = UiConfigurationCoordinator(viewModelScope, repository, container.configurationReadiness, uiEvents)
+    private val configuration = UiConfigurationCoordinator(viewModelScope, repository, container.configurationReadiness, uiEvents,
+        resets = container.configurationReset)
     private val run = RunControlController(configuration, platform, uiEvents, viewModelScope)
     private val connection = ConnectionSettingsController(configuration, platform, uiEvents, run::invalidateStart)
     private val simulator = SimulatorController(configuration, container.simulatorSessions, uiEvents)
@@ -39,6 +40,7 @@ class MainViewModel(application: Application, repository: ConfigRepository) : Vi
             configuration, connection, run, simulator, diagnostics ->
         MainUiState(configuration, connection, run, simulator, diagnostics)
     }.combine(container.connectionState.connectionState) { state, grpc -> state.copy(grpcConnectionState = grpc) }
+        .combine(container.agentLifecycle.state) { state, stop -> state.copy(run = state.run.copy(stop = stop)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, MainUiState(configuration.state.value,
             connection.state.value, run.state.value, simulator.state.value, diagnostics.state.value,
             container.connectionState.connectionState.value))
@@ -81,17 +83,15 @@ class MainViewModel(application: Application, repository: ConfigRepository) : Vi
 
     fun retryConfigurationStorage() { run.invalidateStart(); configuration.retry() }
     fun resetConfigurationStorage() {
-        val simulatorReset = simulator.captureConfigurationReset()
-        configuration.reset(onResetSnapshotApplied = { simulator.configurationResetApplied(simulatorReset) }) {
-            run.stop()
+        configuration.reset {
             run.resetUi()
             connection.clearStatus()
-            simulator.requestStop(simulatorReset.sessionId)
         }
     }
 
     override fun onCleared() {
         run.invalidateStart()
+        configuration.close()
         simulator.onCleared()
         // LocalDiagnostics and pending native cleanup belong to AppContainer. The running agent
         // service has its own lifecycle and continues after the Activity is finished.

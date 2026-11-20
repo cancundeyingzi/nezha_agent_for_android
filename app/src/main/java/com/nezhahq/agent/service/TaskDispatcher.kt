@@ -17,6 +17,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import proto.Nezha.Task
 import proto.Nezha.TaskResult
@@ -32,14 +33,17 @@ internal class TaskDispatcher(
     private val executeShortTask: suspend (Task, RemoteCapabilities) -> TaskResult = { task, capabilities ->
         TaskExecutor.executeTask(task, capabilities = capabilities)
     },
-    private val idleTimeoutMillis: Long = DashboardSessionWatchdog.TASK_IDLE_TIMEOUT_MS
+    private val idleTimeoutMillis: Long = DashboardSessionWatchdog.TASK_IDLE_TIMEOUT_MS,
+    private val liveCapabilities: LiveRemoteCapabilities? = null
 ) {
-    private val capabilities = AtomicReference(initialCapabilities)
+    private val configuredCapabilities = AtomicReference(initialCapabilities)
     private val currentMcpSession = AtomicReference<McpSession?>()
 
+    private fun capabilities(): RemoteCapabilities = liveCapabilities?.current ?: configuredCapabilities.get()
+
     suspend fun updateCapabilities(updated: RemoteCapabilities) {
-        capabilities.set(updated)
-        currentMcpSession.get()?.revokeDisabled(updated)
+        configuredCapabilities.set(updated)
+        currentMcpSession.get()?.revokeDisabled(::capabilities)
     }
 
     suspend fun run(
@@ -52,20 +56,27 @@ internal class TaskDispatcher(
         val streamSessions = createStreamSessions(this, results)
         val workers = List(SHORT_TASK_WORKER_COUNT) {
             launch {
-                for (task in shortTasks) results.send(executeShortTask(task, capabilities.get()))
+                for (task in shortTasks) results.send(executeShortTask(task, capabilities()))
             }
         } + List(COMMAND_WORKER_COUNT) {
             launch {
-                for (task in commands) results.send(executeShortTask(task, capabilities.get()))
+                for (task in commands) results.send(executeShortTask(task, capabilities()))
             }
         }
         var registration: McpSession? = null
+        val observation = liveCapabilities?.observeRevocations { updated ->
+            val children = currentMcpSession.get()?.markDisabled { updated }.orEmpty()
+            if (children.isNotEmpty()) launch {
+                children.forEach(Job::cancel)
+                children.joinAll()
+            }
+        }
         try {
             consumeWithIdleRestart(
                 idleTimeoutMillis = idleTimeoutMillis,
                 streamName = "RequestTask stream",
                 onStreamStarted = { streamScope ->
-                    createMcpSession(streamScope, capabilities::get).also {
+                    createMcpSession(streamScope, ::capabilities).also {
                         registration = it
                         currentMcpSession.set(it)
                     }
@@ -90,6 +101,7 @@ internal class TaskDispatcher(
                 route(task, shortTasks, commands, results, streamSessions, checkNotNull(registration))
             }
         } finally {
+            observation?.close()
             workers.forEach(Job::cancel)
             shortTasks.close()
             commands.close()
@@ -109,7 +121,7 @@ internal class TaskDispatcher(
             mcp.handle(task)
             return
         }
-        RemoteCapabilityPolicy.denialReason(task.type, capabilities.get())?.let { reason ->
+        RemoteCapabilityPolicy.denialReason(task.type, capabilities())?.let { reason ->
             results.send(buildFailedTaskResult(task, reason))
             return
         }

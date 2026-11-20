@@ -106,7 +106,7 @@ fun ConfigScreenContent(
                 )
             ) {
                 Text(
-                    "配置存储不可用",
+                    if (config.resetPending) "配置重置待完成" else "配置存储不可用",
                     style = MaterialTheme.typography.titleMedium,
                     color = LgError
                 )
@@ -123,7 +123,7 @@ fun ConfigScreenContent(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !config.recovering
                 ) {
-                    Text(if (config.retrying) "正在重试…" else "重试读取", fontWeight = FontWeight.Bold)
+                    Text(if (config.retrying) "正在重试…" else if (config.resetPending) "重试重置" else "重试读取", fontWeight = FontWeight.Bold)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 GlassButtonSecondary(
@@ -265,17 +265,29 @@ fun ConfigScreenContent(
                     },
                     modifier = Modifier.weight(1f),
                     // 加载未完成时禁止启动，避免用空配置启动探针。
-                    enabled = config.canPersist && !state.run.savingStart && state.run.pendingStart == null
+                    enabled = config.canPersist && !state.run.savingStart && state.run.pendingStart == null && !state.run.stop.blocksStart
                 ) {
                     Text("启动探针", fontWeight = FontWeight.Bold)
                 }
 
                 GlassButtonSecondary(
                     onClick = { vm.stopAgent() },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    enabled = state.run.stop.phase != com.nezhahq.agent.service.AgentStopPhase.STOPPING
                 ) {
-                    Text("停止探针", fontWeight = FontWeight.Bold)
+                    Text(when (state.run.stop.phase) {
+                        com.nezhahq.agent.service.AgentStopPhase.STOPPING -> "正在停止…"
+                        com.nezhahq.agent.service.AgentStopPhase.PENDING -> "重试停止"
+                        else -> "停止探针"
+                    }, fontWeight = FontWeight.Bold)
                 }
+            }
+            if (state.run.stop.phase != com.nezhahq.agent.service.AgentStopPhase.NONE) {
+                Text(when (state.run.stop.phase) {
+                    com.nezhahq.agent.service.AgentStopPhase.STOPPING -> "正在等待探针资源退出…"
+                    com.nezhahq.agent.service.AgentStopPhase.PENDING -> "探针清理尚未完成，请重试停止；完成前不能重新启动。"
+                    else -> "后台探针服务已停止"
+                }, style = MaterialTheme.typography.bodySmall, color = LgOnSurfaceVariant)
             }
         }
 

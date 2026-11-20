@@ -1,7 +1,9 @@
 package com.nezhahq.agent.service
 
 import com.nezhahq.agent.SilentLoggerRule
+import com.nezhahq.agent.StubConfigRepository
 import com.nezhahq.agent.core.model.RemoteCapabilities
+import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.core.task.TaskTypes
 import com.nezhahq.agent.executor.TaskExecutor
 import com.nezhahq.agent.mcp.McpSession
@@ -222,16 +224,18 @@ class RuntimeComponentIntegrationTest {
         } finally { withTimeout(10_000) { running.cancelAndJoin() } }
     }
 
-    @Test fun capabilityRefreshRevokesOnlyAffectedMcpWorkAndRejectsNewLegacySessionsWithoutReconnect() = runBlocking {
+    @Test fun durableRevocationRejectsNewTasksAndCleansActiveMcpWithoutServiceIpcOrReconnect() = runBlocking {
         val incoming = Channel<Task>(Channel.UNLIMITED)
         val results = Channel<TaskResult>(Channel.UNLIMITED)
         val started = Channel<Long>(Channel.UNLIMITED)
         val stopped = mutableSetOf<Long>()
+        val grants = LiveRemoteCapabilities(CapabilityRepository())
         suspend fun hold(id: Long): Nothing {
             started.send(id)
             try { awaitCancellation() } finally { stopped += id }
         }
         val components = Components(this,
+            liveCapabilities = grants,
             backend = McpTaskBackend { task, _, _ -> hold(task.id) },
             legacySession = { hold(it.task.id) },
             tasks = { outgoing -> channelFlow {
@@ -247,31 +251,37 @@ class RuntimeComponentIntegrationTest {
             incoming.send(task(4, TaskTypes.FS_READ))
             assertEquals(setOf(1L, 2L, 3L, 4L), withTimeout(10_000) { List(4) { started.receive() }.toSet() })
 
-            components.dispatcher.updateCapabilities(ENABLED.copy(shellEnabled = false))
-            assertEquals(setOf(3L), stopped)
+            grants.saveRemoteCapability(RemoteCapability.SHELL, false).getOrThrow()
             incoming.send(task(5, TaskTypes.TERMINAL))
             val shellResults = withTimeout(10_000) { List(2) { results.receive() }.associateBy { it.id } }
             assertTrue(shellResults.getValue(3).successful)
             assertTrue(shellResults.getValue(3).data.contains("Remote shell execution is disabled"))
             assertFalse(shellResults.getValue(5).successful)
+            assertEquals(setOf(3L), stopped)
             assertEquals(2, components.registries.single().activeCount())
 
-            components.dispatcher.updateCapabilities(RemoteCapabilities())
-            assertEquals(setOf(3L, 4L), stopped)
+            grants.saveRemoteCapability(RemoteCapability.FILE_MANAGER, false).getOrThrow()
             incoming.send(task(6, TaskTypes.FILE_MANAGER))
             val fileResults = withTimeout(10_000) { List(2) { results.receive() }.associateBy { it.id } }
             assertTrue(fileResults.getValue(4).successful)
             assertTrue(fileResults.getValue(4).data.contains("Remote file manager is disabled"))
             assertFalse(fileResults.getValue(6).successful)
+            assertEquals(setOf(3L, 4L), stopped)
             assertTrue(started.tryReceive().isFailure)
             assertEquals(1, components.registrations.size)
             assertEquals(1, components.connection.connects)
             assertEquals(0, components.connection.disconnects)
-            components.dispatcher.updateCapabilities(ENABLED)
-            assertEquals("reenabling must not revive a revoked MCP task", setOf(3L, 4L), stopped)
-            assertTrue(started.tryReceive().isFailure)
+            grants.saveRemoteCapability(RemoteCapability.SHELL, true).getOrThrow()
+            incoming.send(task(7, TaskTypes.EXEC))
+            assertEquals(7L, withTimeout(10_000) { started.receive() })
+            grants.saveRemoteCapability(RemoteCapability.SHELL, false).getOrThrow()
+            grants.saveRemoteCapability(RemoteCapability.SHELL, true).getOrThrow()
+            val revoked = withTimeout(10_000) { results.receive() }
+            assertEquals(7L, revoked.id)
+            assertTrue(revoked.data.contains("Remote shell execution is disabled"))
+            assertEquals(setOf(3L, 4L, 7L), stopped)
         } finally { withTimeout(10_000) { running.cancelAndJoin() } }
-        assertEquals(setOf(1L, 2L, 3L, 4L), stopped)
+        assertEquals(setOf(1L, 2L, 3L, 4L, 7L), stopped)
         assertEquals(0, components.registries.single().activeCount())
     }
 
@@ -329,6 +339,7 @@ class RuntimeComponentIntegrationTest {
         backend: McpTaskBackend = McpTaskBackend { task, _, reserve -> owned(task, reserve) },
         shortTask: suspend (Task, RemoteCapabilities) -> TaskResult = { task, _ -> successful(task) },
         legacySession: suspend (StreamTaskRequest) -> Unit = { awaitCancellation() },
+        liveCapabilities: LiveRemoteCapabilities? = null,
         tasks: (Flow<TaskResult>) -> Flow<Task>
     ) {
         val connection = RuntimeTestConnection()
@@ -346,7 +357,7 @@ class RuntimeComponentIntegrationTest {
             stateReportIntervalMillis = 10)
         val dispatcher = TaskDispatcher(ENABLED, { scope, capabilities ->
             McpSession(scope, capabilities, backend).also { registrations += it }
-        }, shortTask, idleMillis)
+        }, shortTask, idleMillis, liveCapabilities)
         private val supervisor = ConnectionSupervisor(connection, { _, _ -> },
             reportInitial = { reporter.reportInitial {} },
             reportState = { _, onReceipt ->
@@ -376,6 +387,15 @@ class RuntimeComponentIntegrationTest {
         fun start(scope: CoroutineScope): Job {
             connection.connect()
             return scope.launch { supervisor.run() }
+        }
+    }
+
+    private class CapabilityRepository : StubConfigRepository() {
+        private var capabilities = ENABLED
+        override fun loadRemoteCapabilities() = capabilities
+        override fun saveRemoteCapability(capability: RemoteCapability, enabled: Boolean): Result<Unit> {
+            capabilities = capabilities.withCapability(capability, enabled)
+            return Result.success(Unit)
         }
     }
 

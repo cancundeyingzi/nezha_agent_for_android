@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.Telephony
 import androidx.core.content.ContextCompat
 import com.nezhahq.agent.service.KeepAliveAccessibilityService
+import com.nezhahq.agent.service.acquireScreenshotFallback
 import com.nezhahq.agent.util.ByteUnits.GIB
 import com.nezhahq.agent.util.ByteUnits.KIB
 import com.nezhahq.agent.util.ByteUnits.MIB
@@ -302,32 +303,39 @@ class AgentCommandHandler(private val context: Context) {
                 return formatScreenshotSuccess(result.path, result.bytes, "无障碍服务")
             }
             is KeepAliveAccessibilityService.ScreenshotSaveResult.Failure -> {
-                Logger.i("AgentCommandHandler: 无障碍截图不可用，尝试已授权高权限兜底")
-                val rootMode = RootShell.isAuthorized()
-                if (!rootMode) {
-                    return buildString {
-                        append("\r\n")
-                        append("❌ 截图保存失败\r\n")
-                        append("目标路径: $targetPath\r\n")
-                        append("原因: ${result.reason}\r\n")
-                        append("\r\n")
-                        append("请确认无障碍服务已启用、所有文件访问可写，或开启 Root/Shizuku 高权限模式后重试。\r\n")
-                        append("\r\n")
-                    }
+                val lease = acquireScreenshotFallback(result) ?: return buildString {
+                    append("\r\n❌ 截图保存失败\r\n")
+                    append("目标路径: $targetPath\r\n")
+                    append("原因: ${result.reason}；截图仍在处理中，请稍后重试。\r\n\r\n")
                 }
-
-                return when (val shellResult = captureScreenshotViaShell(targetPath)) {
-                    is ShellScreenshotResult.Success -> {
-                        Logger.i("AgentCommandHandler: screencap 截图已保存")
-                        formatScreenshotSuccess(shellResult.path, shellResult.bytes, "Root/Shizuku screencap")
+                lease.use {
+                    Logger.i("AgentCommandHandler: 无障碍截图不可用，尝试已授权高权限兜底")
+                    val rootMode = RootShell.isAuthorized()
+                    if (!rootMode) {
+                        return buildString {
+                            append("\r\n")
+                            append("❌ 截图保存失败\r\n")
+                            append("目标路径: $targetPath\r\n")
+                            append("原因: ${result.reason}\r\n")
+                            append("\r\n")
+                            append("请确认无障碍服务已启用、所有文件访问可写，或开启 Root/Shizuku 高权限模式后重试。\r\n")
+                            append("\r\n")
+                        }
                     }
-                    is ShellScreenshotResult.Failure -> buildString {
-                        append("\r\n")
-                        append("❌ 截图保存失败\r\n")
-                        append("目标路径: $targetPath\r\n")
-                        append("无障碍: ${result.reason}\r\n")
-                        append("高权限: ${shellResult.reason}\r\n")
-                        append("\r\n")
+
+                    return when (val shellResult = captureScreenshotViaShell(targetPath)) {
+                        is ShellScreenshotResult.Success -> {
+                            Logger.i("AgentCommandHandler: screencap 截图已保存")
+                            formatScreenshotSuccess(shellResult.path, shellResult.bytes, "Root/Shizuku screencap")
+                        }
+                        is ShellScreenshotResult.Failure -> buildString {
+                            append("\r\n")
+                            append("❌ 截图保存失败\r\n")
+                            append("目标路径: $targetPath\r\n")
+                            append("无障碍: ${result.reason}\r\n")
+                            append("高权限: ${shellResult.reason}\r\n")
+                            append("\r\n")
+                        }
                     }
                 }
             }

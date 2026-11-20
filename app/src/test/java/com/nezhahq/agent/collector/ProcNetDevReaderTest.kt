@@ -15,7 +15,7 @@ class ProcNetDevReaderTest {
             rmnet_data0:	300 3 0 0 0 0 0 0 400 4 0 0 0 0 0 0
         """.trimIndent()
 
-        assertEquals(TrafficSnapshot(rxBytes = 400L, txBytes = 600L), ProcNetDevReader.parse(content))
+        assertEquals(TrafficSnapshot(rxBytes = 400L, txBytes = 600L), ProcNetDevReader.parse(content)?.total)
     }
 
     @Test
@@ -27,7 +27,7 @@ class ProcNetDevReaderTest {
              eth0: 70 0 0 0 0 0 0 0 80 0 0 0 0 0 0 0
         """.trimIndent()
 
-        assertEquals(TrafficSnapshot(rxBytes = 70L, txBytes = 80L), ProcNetDevReader.parse(content))
+        assertEquals(TrafficSnapshot(rxBytes = 70L, txBytes = 80L), ProcNetDevReader.parse(content)?.total)
     }
 
     @Test
@@ -41,7 +41,7 @@ class ProcNetDevReaderTest {
              eth4: 40 0 0 0 0 0 0 0 50 0 0 0 0 0 0 0
         """.trimIndent()
 
-        assertEquals(TrafficSnapshot(rxBytes = 40L, txBytes = 50L), ProcNetDevReader.parse(content))
+        assertEquals(TrafficSnapshot(rxBytes = 40L, txBytes = 50L), ProcNetDevReader.parse(content)?.total)
         assertNull(ProcNetDevReader.parse("eth0: invalid"))
     }
 
@@ -60,15 +60,15 @@ class ProcNetDevReaderTest {
         val receiveOnly = "eth0: 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
         val transmitOnly = "eth0: 0 0 0 0 0 0 0 0 24 0 0 0 0 0 0 0"
 
-        assertEquals(TrafficSnapshot(rxBytes = 42L, txBytes = 0L), ProcNetDevReader.parse(receiveOnly))
-        assertEquals(TrafficSnapshot(rxBytes = 0L, txBytes = 24L), ProcNetDevReader.parse(transmitOnly))
+        assertEquals(TrafficSnapshot(rxBytes = 42L, txBytes = 0L), ProcNetDevReader.parse(receiveOnly)?.total)
+        assertEquals(TrafficSnapshot(rxBytes = 0L, txBytes = 24L), ProcNetDevReader.parse(transmitOnly)?.total)
     }
 
     @Test
     fun `zero in one direction remains a valid cumulative snapshot`() {
         assertEquals(
             TrafficSnapshot(rxBytes = 56L, txBytes = 0L),
-            ProcNetDevReader.parse("eth0: 56 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+            ProcNetDevReader.parse("eth0: 56 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")?.total
         )
     }
 }

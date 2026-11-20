@@ -138,7 +138,7 @@ class McpSessionTest {
         try {
             session.handle(task(1, 15))
             caps.set(enabled.copy(shellEnabled = false))
-            session.revokeDisabled(caps.get())
+            session.revokeDisabled(caps::get)
             caps.set(enabled)
             dispatcher.drain()
             val denied = withTimeout(5_000) { received.receive() }
@@ -208,7 +208,7 @@ class McpSessionTest {
             session.handle(task(1, 15)); session.handle(task(2, 17))
             withTimeout(5_000) { repeat(2) { starts.receive() } }
             caps.set(enabled.copy(shellEnabled = false))
-            revocation = launch { session.revokeDisabled(caps.get()) }
+            revocation = launch { session.revokeDisabled(caps::get) }
             withTimeout(5_000) { cleanupEntered.await() }
             assertFalse(revocation.isCompleted)
             assertTrue(received.tryReceive().isFailure)
@@ -314,7 +314,7 @@ class McpSessionTest {
             withTimeout(5_000) { starts.receive() }
             assertEquals(McpLimits.RESULT_BUDGET_BYTES, session.admission.retainedResultBytes)
             caps.set(enabled.copy(shellEnabled = false))
-            withTimeout(5_000) { session.revokeDisabled(caps.get()) }
+            withTimeout(5_000) { session.revokeDisabled(caps::get) }
             assertEquals("Denial is still waiting for result space", 1, session.admission.activeExecTasks)
             collector.start()
             val results = withTimeout(5_000) { List(3) { received.receive() } }.associateBy { it.id }
@@ -351,7 +351,7 @@ class McpSessionTest {
             session.handle(task(1, 16)); session.handle(task(2, 17)); session.handle(task(3, 15))
             withTimeout(5_000) { repeat(3) { starts.receive() } }
             caps.set(enabled.copy(fileManagerEnabled = false))
-            revocation = launch { session.revokeDisabled(caps.get()) }
+            revocation = launch { session.revokeDisabled(caps::get) }
             withTimeout(5_000) { repeat(2) { cleaning.receive() } }
             assertFalse(revocation.isCompleted)
             assertEquals(1, session.admission.activeExecTasks)
