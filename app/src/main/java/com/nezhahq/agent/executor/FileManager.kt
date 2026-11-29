@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.flow
 import proto.Nezha
 import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
 import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -39,7 +40,7 @@ class FileManager internal constructor(
     ) : this(
         context = context,
         streamId = streamId,
-        openIoStream = { requests -> stub.iOStream(requests) }
+        openIoStream = { requests -> fileManagerRpc(stub, requests) }
     )
 
     private companion object {
@@ -47,38 +48,37 @@ class FileManager internal constructor(
         val STREAM_MAGIC = byteArrayOf(0xFF.toByte(), 0x05, 0xFF.toByte(), 0x05)
 
         // ── 二进制协议标识符 ──────────────────────────────────────────────
-        val FILE_NAME_IDENTIFIER = byteArrayOf(0x4E, 0x5A, 0x46, 0x4E)
-        val FILE_DATA_IDENTIFIER = byteArrayOf(0x4E, 0x5A, 0x54, 0x44)
-        val ERROR_IDENTIFIER = byteArrayOf(0x4E, 0x45, 0x52, 0x52)
-        val COMPLETE_IDENTIFIER = byteArrayOf(0x4E, 0x5A, 0x55, 0x50)
+        val FILE_NAME_IDENTIFIER = "NZFN".toByteArray()
+        val FILE_DATA_IDENTIFIER = "NZTD".toByteArray()
+        val HELLO_IDENTIFIER = "NZHI".toByteArray()
+        val LIST_PAGE_IDENTIFIER = "NZL2".toByteArray()
+        val DOWNLOAD_CHUNK_IDENTIFIER = "NZDC".toByteArray()
+        val DOWNLOAD_END_IDENTIFIER = "NZDE".toByteArray()
+        val ERROR_IDENTIFIER = "NERR".toByteArray()
+        val COMPLETE_IDENTIFIER = "NZUP".toByteArray()
+        val LEGACY_DOWNLOAD_ERROR = ERROR_IDENTIFIER + "下载失败，请重新打开文件管理会话".toByteArray()
 
         const val BUFFER_SIZE = 1024 * 1024
         const val OUTPUT_BUFFER_CAPACITY = 2
+        const val FINAL_FRAME_GRACE_MS = 5_000L
         const val DEFAULT_HOME = "/sdcard/"
         const val UPLOAD_HEADER_OFFSET = 1
         const val UPLOAD_SIZE_BYTES = 8
         const val UPLOAD_PATH_OFFSET = UPLOAD_HEADER_OFFSET + UPLOAD_SIZE_BYTES
         const val UPLOAD_MIN_REQUEST_BYTES = UPLOAD_PATH_OFFSET
-
-        /** 目录项名字的长度在协议里只占一个字节，所以名字最多 255 字节。 */
-        const val MAX_ENTRY_NAME_BYTES = 255
     }
 
     private val outputChannel = Channel<Nezha.IOStreamData>(OUTPUT_BUFFER_CAPACITY)
     private val closed = AtomicBoolean(false)
+    private val ending = CompletableDeferred<Unit>()
+    private var framed = false
 
     private sealed interface SessionState {
         data object Idle : SessionState
         data class Uploading(val session: UploadSession) : SessionState
+        data class DrainingUpload(val remaining: Long, val error: String) : SessionState
 
-        /**
-         * Every later inbound frame is discarded; recovery requires a new session.
-         *
-         * The protocol has no frame boundary that either side can resynchronize on. After a failed
-         * upload the dashboard keeps pushing file content, which must not be read as opcodes. After
-         * a download fails past its header the dashboard stays in its "receiving file" state, so
-         * anything further this side sent would be appended to that file.
-         */
+        /** A malformed upload or incomplete legacy download has lost the command boundary. */
         data object Aborted : SessionState
     }
 
@@ -95,21 +95,40 @@ class FileManager internal constructor(
                 Logger.i("FileManager: 已发送会话握手帧")
 
                 launch { keepAliveLoop() }
+                launch {
+                    ending.await()
+                    delay(FINAL_FRAME_GRACE_MS)
+                    this@session.cancel() // A peer that ignores the half-close must release its slot too.
+                }
 
                 openIoStream(outputFlow()).collect { ioData ->
-                    val bytes = ioData.data.toByteArray()
-                    if (bytes.isEmpty()) return@collect
-
+                    val payload = ioData.data
+                    if (payload.isEmpty) return@collect
                     when (val state = sessionState) {
                         is SessionState.Uploading -> {
-                            handleUploadChunk(state.session, bytes)
+                            handleUploadChunk(state.session, payload.toByteArray())
+                            return@collect
+                        }
+                        is SessionState.DrainingUpload -> {
+                            rejectUpload(state.remaining - payload.size(), state.error)
                             return@collect
                         }
                         SessionState.Aborted -> return@collect
                         SessionState.Idle -> Unit
                     }
 
+                    val bytes = payload.toByteArray()
                     when (bytes[0].toInt() and 0xFF) {
+                        0x03 -> {
+                            if (bytes.size < 2) {
+                                sendError("协商请求缺少版本号")
+                            } else {
+                                val version = if ((bytes[1].toInt() and 0xFF) >= 2) 2 else 1
+                                // 与上游一致，同一会话启用分帧后保持到关闭。
+                                if (version == 2) framed = true
+                                sendData(HELLO_IDENTIFIER + version.toByte())
+                            }
+                        }
                         0x00 -> {
                             val dirPath = String(bytes, 1, bytes.size - 1, Charsets.UTF_8)
                             Logger.i("FileManager: 收到列目录请求")
@@ -122,8 +141,7 @@ class FileManager internal constructor(
                         }
                         0x02 -> {
                             if (bytes.size < UPLOAD_MIN_REQUEST_BYTES) {
-                                abortSession()
-                                sendError("上传请求数据无效（数据长度不足 9 字节）；请重新打开文件管理会话")
+                                finishWithError(ERROR_IDENTIFIER + "上传请求头不完整，请重新打开文件管理会话".toByteArray())
                                 return@collect
                             }
                             val fileSize = ByteBuffer.wrap(bytes, UPLOAD_HEADER_OFFSET, UPLOAD_SIZE_BYTES)
@@ -136,25 +154,20 @@ class FileManager internal constructor(
                             )
                             Logger.i("FileUpload: 收到上传请求")
 
-                            // 建会话失败也必须进入排空状态：面板不等 ack 就把整个文件推进了
-                            // gRPC 缓冲区，而此刻 sessionState 还是 Idle。若停留在 Idle，后续每
-                            // 一块文件内容都会按操作码解释——首字节命中 0x00/0x01/0x02 的概率约
-                            // 1.2%，几千块下来就是几十次以二进制垃圾为路径的列目录/下载/建会话。
-                            // 超过 100 MiB 的上传（UploadSession.validateDeclaredSize 拒绝）正是
-                            // 走这条分支，也正是本状态机要消灭的场景。
+                            try {
+                                UploadSession.validateDeclaredSize(fileSize)
+                            } catch (e: IllegalArgumentException) {
+                                Logger.e("FileUpload: 上传请求被拒绝 (Error=${e.javaClass.simpleName})")
+                                finishWithError(ERROR_IDENTIFIER + (e.message ?: "上传请求无效").toByteArray())
+                                return@collect
+                            }
                             val session = try {
                                 beginUpload(targetPath, fileSize)
-                            } catch (e: IllegalArgumentException) {
-                                abortSession()
-                                Logger.e("FileUpload: 上传请求被拒绝 (Error=${e.javaClass.simpleName})")
-                                sendError("${e.message ?: "上传请求无效"}；请重新打开文件管理会话")
-                                return@collect
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                abortSession()
                                 Logger.e("FileUpload: 无法创建临时缓存文件 (Error=${e.javaClass.simpleName})")
-                                sendError("无法创建临时缓存文件: ${e.message}；请重新打开文件管理会话")
+                                rejectUpload(fileSize, "无法创建临时缓存文件")
                                 return@collect
                             }
 
@@ -177,7 +190,6 @@ class FileManager internal constructor(
         targetPath: String,
         declaredSize: Long
     ): UploadSession = withContext(Dispatchers.IO) {
-        UploadSession.validateDeclaredSize(declaredSize)
         val cacheFile = File.createTempFile("nezha_upload_", ".tmp", context.cacheDir)
         try {
             UploadSession.create(targetPath, declaredSize, cacheFile).also {
@@ -198,7 +210,7 @@ class FileManager internal constructor(
         for (path in listOf(requested, DEFAULT_HOME).distinct()) {
             val entries = readDirectory(path, privileged) ?: continue
             val responsePath = if (path.endsWith('/')) path else "$path/"
-            sendData(buildListDirResponse(responsePath, entries))
+            sendDirectory(responsePath, entries)
             return@withContext
         }
         sendError("无法访问目录: $requestedDir（也无法回退到 $DEFAULT_HOME）")
@@ -222,20 +234,9 @@ class FileManager internal constructor(
         }
     }
 
-    /**
-     * 发送一个文件：先发 12 字节头（标识 + 声明长度），随后恰好发送声明长度的内容。
-     *
-     * 面板按声明长度计数，收满才结束接收。因此内容多一个字节或少一个字节都不行：
-     * 文件在读取期间变长、变短或读取中断时均报错。头帧一旦发出，
-     * 面板就停在"接收文件"状态，此后的失败使本会话进入排空状态（见 [SessionState.Aborted]）。
-     */
     private suspend fun download(filePath: String) {
-        val declaredSize: Long
-        val inputStream: InputStream
-        try {
-            declaredSize = downloads.size(filePath) ?: return sendError("无法获取文件信息: $filePath")
-            if (declaredSize <= 0L) return sendError("请求的文件为空")
-            inputStream = downloads.open(filePath) ?: return sendError("无法打开文件: $filePath（权限不足）")
+        val opened = try {
+            downloads.open(filePath) ?: return sendError("无法打开文件: $filePath（权限不足）")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -243,6 +244,8 @@ class FileManager internal constructor(
             return sendError("下载失败: ${e.message}")
         }
 
+        val inputStream = opened.input
+        var declaredSize = 0L
         var headerSent = false
         val closeLock = Any()
         var streamClosed = false
@@ -272,29 +275,16 @@ class FileManager internal constructor(
                     }
                 }
                 try {
-                    val headerBuf = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
-                    headerBuf.put(FILE_DATA_IDENTIFIER)
-                    headerBuf.putLong(declaredSize)
-                    headerSent = true
-                    sendData(headerBuf.array())
-
-                    val buffer = ByteArray(BUFFER_SIZE)
-                    var remaining = declaredSize
-                    while (remaining > 0) {
-                        val wanted = minOf(buffer.size.toLong(), remaining).toInt()
-                        val bytesRead = withContext(Dispatchers.IO) {
-                            inputStream.read(buffer, 0, wanted)
-                        }
-                        if (bytesRead == -1) throw IOException("文件内容少于声明长度")
-                        if (bytesRead > 0) {
-                            remaining -= bytesRead
-                            if (remaining == 0L) {
-                                if (inputStream.read() != -1) throw IOException("读取期间文件长度发生变化")
-                                downloads.verifyComplete(inputStream)
-                            }
-                            sendData(buffer.copyOf(bytesRead))
-                        }
+                    declaredSize = opened.readLength()
+                    if (declaredSize < 0 || (declaredSize == 0L && !framed)) {
+                        sendError("请求的文件大小无效或为空")
+                        return@coroutineScope
                     }
+                    // 面板 Worker 收到零长度头就交付空文件。
+                    if (declaredSize == 0L) verifyDownloadEnd(inputStream)
+                    headerSent = true
+                    sendData(sizeFrame(FILE_DATA_IDENTIFIER, declaredSize))
+                    sendDownloadContent(inputStream, declaredSize)
                     Logger.i("FileManager: 文件下载完成")
                 } finally {
                     cancellationCloser.cancel()
@@ -306,58 +296,98 @@ class FileManager internal constructor(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Logger.e("FileManager: 下载失败 (Error=${e.javaClass.simpleName})")
-            if (headerSent) {
-                abortSession()
-                sendError("下载失败: ${e.message}；请重新打开文件管理会话")
+            if (headerSent && !framed) {
+                // 旧面板把长于 16 KiB 或等于剩余长度的帧作为正文。已发的非末片均为整 1 MiB。
+                val lengthCollision = declaredSize % BUFFER_SIZE == LEGACY_DOWNLOAD_ERROR.size.toLong()
+                finishWithError(if (lengthCollision) LEGACY_DOWNLOAD_ERROR + "。".toByteArray() else LEGACY_DOWNLOAD_ERROR)
             } else {
-                sendError("下载失败: ${e.message}")
+                sendError("下载失败: ${e.message ?: "无法读取文件信息或内容"}")
             }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { closeInputStream() }
         }
     }
 
-    private suspend fun handleUploadChunk(session: UploadSession, data: ByteArray) {
-        try {
-            when (val result = withContext(Dispatchers.IO) { session.writeChunk(data) }) {
-                UploadWriteResult.AwaitingMore -> return
-                UploadWriteResult.Complete -> completeUpload(session)
-                is UploadWriteResult.Rejected -> {
-                    abortSession()
-                    Logger.e("FileUpload: 上传校验失败 (Error=DeclaredSizeExceeded)")
-                    sendError("${result.message}；请重新打开文件管理会话")
-                }
+    private fun sizeFrame(identifier: ByteArray, size: Long): ByteArray =
+        ByteBuffer.allocate(identifier.size + Long.SIZE_BYTES).put(identifier).putLong(size).array()
+
+    private suspend fun verifyDownloadEnd(input: InputStream) {
+        if (input.read() != -1) throw IOException("读取期间文件长度发生变化")
+        downloads.verifyComplete(input)
+    }
+
+    private suspend fun sendDownloadContent(input: InputStream, declaredSize: Long) {
+        val prefix = if (framed) DOWNLOAD_CHUNK_IDENTIFIER.size else 0
+        val buffer = ByteArray(minOf(BUFFER_SIZE.toLong() - prefix, declaredSize).toInt() + prefix)
+        if (framed) DOWNLOAD_CHUNK_IDENTIFIER.copyInto(buffer)
+        var remaining = declaredSize
+        while (remaining > 0) {
+            val count = minOf(remaining, (buffer.size - prefix).toLong()).toInt()
+            var filled = 0
+            while (filled < count) {
+                currentCoroutineContext().ensureActive()
+                val read = input.read(buffer, prefix + filled, count - filled)
+                if (read <= 0) throw IOException("文件内容少于声明长度")
+                filled += read
             }
+            remaining -= count
+            if (remaining == 0L) {
+                // 旧面板收满字节就标记成功，必须先确认 EOF 和高权限子进程的退出状态。
+                verifyDownloadEnd(input)
+            }
+            sendData(buffer, prefix + count)
+        }
+        if (framed) sendData(sizeFrame(DOWNLOAD_END_IDENTIFIER, declaredSize))
+    }
+
+    private suspend fun handleUploadChunk(session: UploadSession, data: ByteArray) {
+        // Once this frame has arrived, all its bytes count towards the wire length even if local I/O fails.
+        val remaining = session.declaredSize - session.received - data.size
+        val result = try {
+            withContext(Dispatchers.IO) { session.writeChunk(data) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            abortSession()
             Logger.e("FileUpload: 写入缓存文件失败 (Error=${e.javaClass.simpleName})")
-            sendError("写入文件失败: ${e.message}；请重新打开文件管理会话")
+            rejectUpload(remaining, "写入缓存文件失败")
+            return
+        }
+        when (result) {
+            UploadWriteResult.AwaitingMore -> Unit
+            UploadWriteResult.Complete -> completeUpload(session)
+            is UploadWriteResult.Rejected -> rejectUpload(remaining, result.message)
+        }
+    }
+
+    /** Upstream sends raw upload frames until it sees an error. Report it only at the body boundary. */
+    private suspend fun rejectUpload(remaining: Long, error: String) {
+        if (remaining < 0) {
+            finishWithError(ERROR_IDENTIFIER + "$error；请重新打开文件管理会话".toByteArray())
+            return
+        }
+        (sessionState as? SessionState.Uploading)?.session?.abort()
+        if (remaining == 0L) {
+            sessionState = SessionState.Idle
+            sendError(error)
+        } else {
+            sessionState = SessionState.DrainingUpload(remaining, error)
         }
     }
 
     private suspend fun completeUpload(session: UploadSession) {
-        var saved = false
-        try {
-            withContext(Dispatchers.IO) {
-                session.close()
-            }
-            Logger.i("FileUpload: 缓存完成，正在保存")
-            val saveFailure = uploads.save(session.cacheFile, session.targetPath)
-            if (saveFailure == null) {
-                saved = true
-                sendData(COMPLETE_IDENTIFIER)
-                Logger.i("FileUpload: 文件上传完成")
-            } else {
-                sessionState = SessionState.Aborted
-                sendError("文件保存失败（$saveFailure），请检查目标类型、权限和剩余空间: ${session.targetPath}；请重新打开文件管理会话")
-                Logger.e("FileUpload: 无法保存到目标路径")
-            }
+        val failure = try {
+            withContext(Dispatchers.IO) { session.close() }
+            uploads.save(session.cacheFile, session.targetPath)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.e("FileUpload: 保存失败 (Error=${e.javaClass.simpleName})")
+            "写入失败"
         } finally {
-            sessionState = if (saved) SessionState.Idle else SessionState.Aborted
+            sessionState = SessionState.Idle
             session.abort()
         }
+        if (failure == null) sendData(COMPLETE_IDENTIFIER) else sendError("文件保存失败（$failure）")
     }
 
     /** 本会话后续所有入站帧只排空，重新打开文件管理器后才能接收新指令；进行中的上传一并丢弃。 */
@@ -367,24 +397,52 @@ class FileManager internal constructor(
         session?.abort()
     }
 
+    /** Queue the final error and end the request flow so gRPC sends it before its half-close. */
+    private suspend fun finishWithError(frame: ByteArray) {
+        abortSession()
+        ending.complete(Unit)
+        sendData(frame)
+        close()
+    }
+
     private data class FileEntry(val name: String, val isDir: Boolean)
 
-    private fun buildListDirResponse(dir: String, entries: List<FileEntry>): ByteArray {
-        val bos = ByteArrayOutputStream(1024)
+    private suspend fun sendDirectory(dir: String, entries: List<FileEntry>) {
         val pathBytes = dir.toByteArray(Charsets.UTF_8)
-        bos.write(FILE_NAME_IDENTIFIER)
-        val pathLenBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
-        pathLenBuf.putInt(pathBytes.size)
-        bos.write(pathLenBuf.array())
-        bos.write(pathBytes)
-
-        for (entry in entries) {
-            val nameBytes = truncateUtf8(entry.name, MAX_ENTRY_NAME_BYTES)
-            bos.write(if (entry.isDir) 1 else 0)
-            bos.write(nameBytes.size)
-            bos.write(nameBytes, 0, nameBytes.size)
+        val headerSize = if (framed) 9 else 8
+        if (framed && pathBytes.size > BUFFER_SIZE - headerSize) return sendError("目录路径过长")
+        val buffer = ByteArrayOutputStream(1024)
+        val output = DataOutputStream(buffer)
+        fun beginPage() {
+            buffer.reset()
+            output.write(if (framed) LIST_PAGE_IDENTIFIER else FILE_NAME_IDENTIFIER)
+            if (framed) output.writeByte(0)
+            output.writeInt(pathBytes.size)
+            output.write(pathBytes)
         }
-        return bos.toByteArray()
+
+        beginPage()
+        for (entry in entries) {
+            val name = entry.name.toByteArray(Charsets.UTF_8)
+            if (framed) {
+                val entrySize = 3 + name.size
+                if (name.size > 0xffff || entrySize > BUFFER_SIZE - headerSize - pathBytes.size) continue
+                if (entrySize > BUFFER_SIZE - buffer.size()) {
+                    sendData(buffer.toByteArray())
+                    beginPage()
+                }
+                output.writeByte(if (entry.isDir) 1 else 0)
+                output.writeShort(name.size)
+            } else {
+                if (name.size > 0xff) continue
+                output.writeByte(if (entry.isDir) 1 else 0)
+                output.writeByte(name.size)
+            }
+            output.write(name)
+        }
+        val last = buffer.toByteArray()
+        if (framed) last[LIST_PAGE_IDENTIFIER.size] = 1
+        sendData(last)
     }
 
     private fun outputFlow(): Flow<Nezha.IOStreamData> = flow {
@@ -407,12 +465,12 @@ class FileManager internal constructor(
         } catch (_: Exception) {}
     }
 
-    private suspend fun sendData(data: ByteArray) {
+    private suspend fun sendData(data: ByteArray, size: Int = data.size) {
         if (closed.get()) return
         try {
             outputChannel.send(
                 Nezha.IOStreamData.newBuilder()
-                    .setData(ByteString.copyFrom(data))
+                    .setData(ByteString.copyFrom(data, 0, size))
                     .build()
             )
         } catch (e: CancellationException) {
@@ -422,7 +480,7 @@ class FileManager internal constructor(
 
     private suspend fun sendError(message: String) {
         Logger.e("FileManager: 向面板报告操作失败")
-        val errorBytes = ERROR_IDENTIFIER + message.toByteArray(Charsets.UTF_8)
+        val errorBytes = ERROR_IDENTIFIER + truncateUtf8(message, BUFFER_SIZE - ERROR_IDENTIFIER.size)
         sendData(errorBytes)
     }
 
@@ -436,16 +494,7 @@ class FileManager internal constructor(
 
 }
 
-/**
- * 按 UTF-8 字节上限截断 [value]，且不切开多字节序列。
- *
- * 原实现是 `nameBytes.size.coerceAtMost(255)`：一个 3 字节的汉字正好跨过上限时会被截掉
- * 一半，面板收到的是无法解码的字节，整个名字都变成乱码。上限本身是协议要求的
- * （长度只占一个字节），所以只能在字节层面逼近它，不能改成按字符数截断。
- *
- * UTF-8 的续接字节固定是 `10xxxxxx`，从上限处向前回退到第一个非续接字节，
- * 就是离上限最近的合法字符边界。
- */
+/** 让错误信息完整落在一个中继帧内，保留合法的 UTF-8 前缀。 */
 internal fun truncateUtf8(value: String, maxBytes: Int): ByteArray {
     val bytes = value.toByteArray(Charsets.UTF_8)
     if (bytes.size <= maxBytes) return bytes

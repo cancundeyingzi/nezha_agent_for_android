@@ -11,6 +11,7 @@ import com.nezhahq.agent.executor.runOrdinaryTerminalSignal
 import com.nezhahq.agent.executor.terminalLaunchCommand
 import com.nezhahq.agent.executor.TerminalIdentity
 import com.nezhahq.agent.executor.terminalSignalScript
+import com.nezhahq.agent.executor.TERMINAL_SIGNAL_TIMEOUT_MS
 import android.system.Os
 import android.system.ErrnoException
 import android.system.OsConstants
@@ -140,7 +141,7 @@ class TerminalShellRegressionTest {
                 assertTrue(failure is TerminalShutdownPendingException)
                 assertEquals(1, owner.retainedCount)
                 assertTrue(File("/proc/$child").exists())
-                withTimeout(5_000) { owner.close() }
+                withTimeout(TERMINAL_SIGNAL_TIMEOUT_MS + 3_000) { owner.close() }
                 withTimeout(5_000) { reader.cancelAndJoin(); command.await() }
                 assertEquals(0, owner.retainedCount)
                 assertEquals(2, attempts.get())
@@ -207,8 +208,11 @@ class TerminalShellRegressionTest {
             val pid = Regex("session-pid=(\\d+)").find(output.text())!!.groupValues[1].toInt()
             val stat = File("/proc/$pid/stat").readText().substringAfterLast(") ").trim().split(Regex("\\s+"))
             val identity = TerminalIdentity(pid, stat[2].toInt(), stat[3].toInt(), stat[19].toLong(), Os.getuid() + 1)
-            val rejected = runOrdinaryTerminalSignal(terminalSignalScript(identity, "KILL", deviceApplication.applicationInfo.sourceDir), 2_000)
-            assertFalse(rejected.successful)
+            val rejected = runOrdinaryTerminalSignal(
+                terminalSignalScript(identity, "KILL", deviceApplication.applicationInfo.sourceDir), TERMINAL_SIGNAL_TIMEOUT_MS
+            )
+            assertFalse(rejected.timedOut)
+            assertEquals(1, rejected.exitCode)
             assertTrue(File("/proc/$pid").exists())
             assertEquals(0, shell.execute("echo gateway-identity-preserved"))
             assertTrue(output.text().contains("gateway-identity-preserved"))
@@ -225,7 +229,7 @@ class TerminalShellRegressionTest {
                 }
                 awaitCondition("child started") { output.text().contains("closing-child=") }
                 val pid = Regex("closing-child=(\\d+)").find(output.text())!!.groupValues[1].toInt()
-                withTimeout(5_000) { shell.close() }
+                withTimeout(TERMINAL_SIGNAL_TIMEOUT_MS + 3_000) { shell.close() }
                 awaitCondition("child reaped") { !File("/proc/$pid").exists() }
                 withTimeout(5_000) { running.await() }
             }

@@ -59,18 +59,18 @@ internal class ProcessCompatibility(
     fun waitFor(process: Process, timeoutMillis: Long): ProcessWaitResult {
         require(timeoutMillis >= 0) { "timeoutMillis must not be negative" }
         val deadlineNanos = nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
-        return waitForUntil(process, deadlineNanos)
+        return waitForUntil(deadlineNanos, process::exitValue)
     }
 
     @Throws(InterruptedException::class)
-    fun waitForUntil(process: Process, deadlineNanos: Long): ProcessWaitResult {
+    fun waitForUntil(deadlineNanos: Long, exitValue: () -> Int): ProcessWaitResult {
         while (true) {
             if (hasReachedDeadline(nanoTime(), deadlineNanos)) {
                 return ProcessWaitResult.TimedOut
             }
 
             val exitCode = try {
-                process.exitValue()
+                exitValue()
             } catch (_: IllegalThreadStateException) {
                 null
             }
@@ -158,7 +158,7 @@ internal class ProcessExecutionOrchestrator(
     private val delayMillis: suspend (Long) -> Unit = { delay(it) }
 ) {
     suspend fun executeUntil(
-        process: Process,
+        process: CommandProcess,
         deadlineNanos: Long,
         maxOutputBytes: Int
     ): ProcessExecutionResult = coroutineScope {
@@ -166,7 +166,7 @@ internal class ProcessExecutionOrchestrator(
 
         fun claimAndTerminate(terminalState: ProcessExecutionState) {
             if (state.compareAndSet(ProcessExecutionState.Running, terminalState)) {
-                processCompatibility.terminate(process)
+                process.terminate()
             }
         }
 
@@ -186,11 +186,11 @@ internal class ProcessExecutionOrchestrator(
             val waitResult = runCancellableBlocking(
                 onCancellation = { claimAndTerminate(ProcessExecutionState.Cancelled) }
             ) { isActive ->
-                output = readLimitedUtf8(process.inputStream, maxOutputBytes)
-                if (!isActive()) {
-                    return@runCancellableBlocking ProcessWaitResult.TimedOut
+                output = readLimitedUtf8(process.openOutput(), maxOutputBytes)
+                processCompatibility.waitForUntil(deadlineNanos) {
+                    if (!isActive()) throw CancellationException("Process execution cancelled")
+                    process.exitValue()
                 }
-                processCompatibility.waitForUntil(process, deadlineNanos)
             }
 
             when (waitResult) {
@@ -218,12 +218,15 @@ internal class ProcessExecutionOrchestrator(
             claimAndTerminate(ProcessExecutionState.Cancelled)
             throw cancelled
         } catch (failure: Throwable) {
+            if (failure is Exception && state.get() === ProcessExecutionState.TimedOut) {
+                return@coroutineScope ProcessExecutionResult.TimedOut(output)
+            }
             claimAndTerminate(ProcessExecutionState.Failed)
             throw failure
         } finally {
             watchdog.cancel()
             if (state.get() is ProcessExecutionState.Exited) {
-                processCompatibility.closeStreams(process)
+                process.close()
             }
         }
     }
@@ -302,15 +305,12 @@ object TaskExecutor {
      * @param capabilities locally granted remote task capabilities
      * @return TaskResult       包含延时、成功状态和数据的执行结果
      */
-    suspend fun executeTask(
-        task: Task,
-        capabilities: RemoteCapabilities
-    ): TaskResult = executeTask(task, capabilities, TcpConnector.shared)
-
     internal suspend fun executeTask(
         task: Task,
         capabilities: RemoteCapabilities,
-        tcpConnector: TcpConnector
+        apk: String,
+        tcpConnector: TcpConnector = TcpConnector.shared,
+        commandTimeoutMillis: Long = COMMAND_TIMEOUT_MS
     ): TaskResult = withContext(Dispatchers.IO) {
         val resultBuilder = TaskResult.newBuilder()
             .setId(task.id)
@@ -395,7 +395,7 @@ object TaskExecutor {
 
                 // ── TaskType 4：远程命令执行（带超时保护）─────────────────────
                 TaskTypes.COMMAND -> {
-                    executeCommand(task.data, resultBuilder)
+                    reportCommandResult(resultBuilder) { runCommand(apk, task.data, commandTimeoutMillis) }
                 }
 
                 TaskTypes.KEEPALIVE -> {
@@ -445,62 +445,35 @@ object TaskExecutor {
     // 命令执行（带超时 + 进程销毁）
     // ──────────────────────────────────────────────────────────────────────────
 
-    /**
-     * 执行 Shell 命令，带 2 小时超时保护。
-     *
-     * ## 对齐官方 Go Agent 的安全机制
-     * - 官方使用 `processgroup.NewProcessExitGroup()` + `time.NewTimer(time.Hour * 2)`
-     * - Android 端使用 2 小时看门狗，并按系统版本选择兼容的进程终止方式
-     * - 合并 stderr 到 stdout（`redirectErrorStream(true)`），与 Go Agent 行为一致
-     *
-     * ## 超时处理
-     * API 26+ 超时后强制终止进程；API 23-25 只能调用 `destroy()`。
-     * 注意：Android 普通权限下无法使用进程组 kill，仅能销毁直接子进程。
-     * 若命令 fork 了孙进程，孙进程可能成为孤儿进程（这是 Android 沙箱的固有限制）。
-     *
-     * @param command        要执行的 Shell 命令字符串
-     * @param resultBuilder  TaskResult 构建器，用于设置执行结果
-     */
-    private suspend fun executeCommand(command: String, resultBuilder: TaskResult.Builder) {
-        val startTime = System.currentTimeMillis()
-        // 合并 stderr 到 stdout，避免 stderr 缓冲区满导致的死锁
-        val process = ProcessBuilder("sh", "-c", command)
-            .redirectErrorStream(true)
-            .start()
-        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(COMMAND_TIMEOUT_MS)
+    private suspend fun runCommand(apk: String, command: String, timeoutMillis: Long): ProcessExecutionResult {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        return processOrchestrator.executeUntil(startLegacyCommand(apk, command), deadline, MAX_COMMAND_OUTPUT_BYTES)
+    }
 
-        try {
-            when (
-                val execution = processOrchestrator.executeUntil(
-                    process = process,
-                    deadlineNanos = deadlineNanos,
-                    maxOutputBytes = MAX_COMMAND_OUTPUT_BYTES
-                )
-            ) {
-                is ProcessExecutionResult.Exited -> resultBuilder
-                    .setData(execution.output)
-                    .setDelay((System.currentTimeMillis() - startTime).toFloat())
-                    .setSuccessful(execution.exitCode == 0)
-
-                is ProcessExecutionResult.TimedOut -> {
-                    val elapsed = (System.currentTimeMillis() - startTime) / 1000
-                    // The task id, not the command: dashboard-supplied commands routinely carry
-                    // credentials, and the in-app log view and logcat are both readable.
-                    Logger.i(
-                        "TaskExecutor: 命令执行超时（${elapsed}s），已终止 (TaskID=${resultBuilder.id})"
-                    )
-                    resultBuilder
-                        .setData("Command execution timed out after ${elapsed}s.\n${execution.output}")
-                        .setDelay((System.currentTimeMillis() - startTime).toFloat())
-                        .setSuccessful(false)
-                }
-            }
+    internal suspend fun reportCommandResult(
+        builder: TaskResult.Builder,
+        nanoTime: () -> Long = System::nanoTime,
+        run: suspend () -> ProcessExecutionResult
+    ) {
+        val started = nanoTime()
+        val execution = try {
+            run()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            logTaskFailure(resultBuilder.id, e)
-            val delay = (System.currentTimeMillis() - startTime).toFloat()
-            resultBuilder.setData(e.message ?: "Unknown error").setDelay(delay).setSuccessful(false)
+            logTaskFailure(builder.id, e)
+            builder.setData(e.message ?: "Unknown error").setSuccessful(false)
+            return
+        } finally {
+            builder.delay = ((nanoTime() - started) / 1_000_000_000.0).toFloat()
+        }
+        when (execution) {
+            is ProcessExecutionResult.Exited -> builder.setData(execution.output).setSuccessful(execution.exitCode == 0)
+            is ProcessExecutionResult.TimedOut -> {
+                val seconds = builder.delay.toLong()
+                Logger.i("TaskExecutor: 命令执行超时（${seconds}s），已终止 (TaskID=${builder.id})")
+                builder.setData("Command execution timed out after ${seconds}s.\n${execution.output}").setSuccessful(false)
+            }
         }
     }
 

@@ -72,12 +72,29 @@
 -keep,allowobfuscation class com.nezhahq.agent.executor.TerminalProtocolKt { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.ShellBackendPolicy { public *; }
 # Exact cross-APK ABI used by the file and runtime cancellation regressions.
+-keep,allowobfuscation class com.nezhahq.agent.executor.TaskExecutor {
+    public static ** INSTANCE;
+    public *** executeTask*(...);
+}
 -keep,allowobfuscation class com.nezhahq.agent.util.IsolatedShellCommandKt { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.ShellCommandResult { public *; }
 -keep,allowobfuscation interface com.nezhahq.agent.grpc.GrpcConnection { public *; }
 -keep,allowobfuscation enum com.nezhahq.agent.grpc.GrpcTransportMode { *; }
 # Exact constructor used to inject controlled DNS into the real runtime cancellation regression.
 -keep,allowobfuscation class com.nezhahq.agent.util.TcpConnector { public <init>(...); }
+# Cross-APK calls from the blocked GPU handshake, stop and UI sampling regression.
+-keep,allowobfuscation class com.nezhahq.agent.collector.GpuHardwareInfoCache {
+    public <init>(kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0,long,int,kotlin.jvm.internal.DefaultConstructorMarker);
+    public kotlin.Pair getCachedInfo();
+    public java.lang.Object awaitName(kotlin.coroutines.Continuation);
+}
+-keep,allowobfuscation class com.nezhahq.agent.collector.GpuCollector {
+    public <init>(kotlin.jvm.functions.Function0,long,com.nezhahq.agent.collector.GpuHardwareInfoCache,int,kotlin.jvm.internal.DefaultConstructorMarker);
+}
+-keep,allowobfuscation class com.nezhahq.agent.ui.main.AndroidInstantSampler {
+    public <init>(android.content.Context,com.nezhahq.agent.collector.GpuHardwareInfoCache);
+    public java.lang.Object sample(kotlin.coroutines.Continuation);
+}
 
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.ApplicationHelperLauncher { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.McpHelperTransport { public *; }

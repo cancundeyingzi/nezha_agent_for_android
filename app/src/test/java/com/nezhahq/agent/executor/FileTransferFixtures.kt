@@ -13,7 +13,7 @@ internal object NoPrivilegedFileShell : PrivilegedFileShell {
     override fun directoryListCommand(path: String): String = error("Unexpected privileged listing")
     override suspend fun run(command: String, timeoutMillis: Long, input: File?): ShellCommandResult =
         error("Unexpected privileged command")
-    override fun openOutput(command: String): InputStream? = error("Unexpected privileged stream")
+    override fun openFile(path: String): InputStream? = error("Unexpected privileged stream")
 }
 
 internal fun hostUploadWriter(shell: PrivilegedFileShell = NoPrivilegedFileShell) = UploadTargetWriter(shell) { source, target ->

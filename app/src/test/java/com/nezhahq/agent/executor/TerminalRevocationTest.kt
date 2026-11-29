@@ -1,5 +1,6 @@
 package com.nezhahq.agent.executor
 
+import com.google.protobuf.ByteString
 import com.nezhahq.agent.util.CapturedProcess
 import com.nezhahq.agent.util.RootShell
 import com.nezhahq.agent.util.ShellCommandResult
@@ -16,11 +17,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.After
+import proto.Nezha.IOStreamData
 
 class TerminalRevocationTest {
     private val token = "terminalRevocationToken"
@@ -29,6 +33,46 @@ class TerminalRevocationTest {
 
     @After fun signalHelpersAreReleased() = runBlocking {
         withTimeout(5_000) { while (TerminalSignalRunner.retainedHelpers != 0) delay(10) }
+    }
+
+    @Test(timeout = 15000) fun failedRemoteStreamClosesShellWhileCommandWriteIsBlockedAndReleasesCapacity() = runBlocking {
+        val owner = TerminalSessionOwner(1)
+        val writeBlocked = CompletableDeferred<Unit>()
+        val signalBudgets = mutableMapOf<String, Long>()
+        val process = RunningProcess { text ->
+            if (text.startsWith("1\n")) record("DONE:1:0") // Complete the manager's startup probe.
+            if (text.startsWith("2\n")) {
+                assertTrue(text.contains("pwd"))
+                writeBlocked.complete(Unit)
+                check(destroyed.await(10, TimeUnit.SECONDS)) { "The blocked writer outlived its terminal" }
+                throw IOException("stdin closed")
+            }
+        }
+        val manager = TerminalManager("terminal", { outgoing -> flow {
+            outgoing.first()
+            emit(IOStreamData.newBuilder().setData(ByteString.copyFromUtf8("\u0000pwd\r")).build())
+            writeBlocked.await()
+            emit(IOStreamData.newBuilder().setData(ByteString.copyFromUtf8("\u0000\u0003")).build())
+            assertEquals(1, owner.retainedCount)
+            throw IOException("remote stream failed")
+        } }, { owner.open {
+            ProcessTerminalShell(process, "stub", { identity, signal, timeout ->
+                assertEquals(target, identity)
+                signalBudgets[signal] = timeout
+                success
+            }, protocol = TerminalProtocol(token), launchCommand = ":")
+        } }, { error("Unexpected virtual command") })
+
+        withTimeout(5_000) { manager.run() }
+
+        assertTrue(writeBlocked.isCompleted)
+        // API 36 took 2.4 s just to enter the helper. KILL then allows 1 s for verified group exit.
+        assertEquals(mapOf("INT" to 5_000L, "KILL" to 5_000L), signalBudgets)
+        assertEquals(1, process.destroyCalls.get())
+        assertEquals(0, owner.retainedCount)
+        owner.open {
+            ProcessTerminalShell(exitedProcess(), "stub", { _, _, _ -> error("Unused shell") }, launchCommand = ":")
+        }.close()
     }
 
     @Test(timeout = 15000) fun rootDetachmentRejectsCommandsBeforeCleaningTheOriginalGroupAndAllowsRestart() = runBlocking {
@@ -306,19 +350,23 @@ class TerminalRevocationTest {
         { _, signal, timeout -> if (signal == "KILL") privilege.terminate(timeout) else privilege.interrupt(timeout) },
         protocol = TerminalProtocol(token), launchCommand = ":", privilege = privilege)
 
-    private inner class RunningProcess(ready: Boolean = true) : Process() {
+    private inner class RunningProcess(
+        ready: Boolean = true,
+        private val onWrite: RunningProcess.(String) -> Unit = {}
+    ) : Process() {
         val destroyCalls = AtomicInteger()
         val streamCloses = AtomicInteger()
         val bootstrapWritten = CompletableDeferred<Unit>()
         val commandWritten = CompletableDeferred<Unit>()
         private val bytes = LinkedBlockingQueue<Int>()
-        @Volatile private var finished = false
+        val destroyed = CountDownLatch(1)
         private val stdin = object : ByteArrayOutputStream() {
             @Synchronized override fun write(b: ByteArray, off: Int, len: Int) {
                 super.write(b, off, len)
                 val text = b.copyOfRange(off, off + len).toString(Charsets.UTF_8)
                 if (text.contains("READY:")) bootstrapWritten.complete(Unit)
                 if (text.contains("sleep forever")) commandWritten.complete(Unit)
+                onWrite(text)
             }
             override fun close() { streamCloses.incrementAndGet() }
         }
@@ -339,13 +387,16 @@ class TerminalRevocationTest {
             override fun close() { streamCloses.incrementAndGet(); bytes.offer(-1) }
         }
         init { if (ready) ready() }
-        fun ready() { "\u001eNEZHA_$token:READY:1234:1234:1234:9876:0\u001f\n".toByteArray().forEach { bytes.offer(it.toInt() and 255) } }
+        fun ready() = record("READY:1234:1234:1234:9876:0")
+        fun record(payload: String) {
+            "\u001eNEZHA_$token:$payload\u001f\n".toByteArray().forEach { bytes.offer(it.toInt() and 255) }
+        }
         fun written(): String = synchronized(stdin) { stdin.toString(Charsets.UTF_8.name()) }
         override fun getInputStream() = stdout
         override fun getOutputStream() = stdin
         override fun getErrorStream() = ByteArrayInputStream(byteArrayOf())
-        override fun exitValue(): Int = if (finished) 0 else throw IllegalThreadStateException("running")
+        override fun exitValue(): Int = if (destroyed.count == 0L) 0 else throw IllegalThreadStateException("running")
         override fun waitFor() = exitValue()
-        override fun destroy() { destroyCalls.incrementAndGet(); finished = true; bytes.offer(-1) }
+        override fun destroy() { destroyCalls.incrementAndGet(); destroyed.countDown(); bytes.offer(-1) }
     }
 }

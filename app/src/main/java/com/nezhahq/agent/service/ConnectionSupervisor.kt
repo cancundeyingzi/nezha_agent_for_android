@@ -11,6 +11,7 @@ import java.security.cert.CertificateException
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -23,7 +24,7 @@ import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
 internal class ConnectionSupervisor(
     private val connection: GrpcConnection,
     private val statusSink: (GrpcConnectionState, String) -> Unit,
-    private val reportInitial: suspend (NezhaServiceCoroutineStub) -> Unit,
+    private val reportInitial: suspend CoroutineScope.(NezhaServiceCoroutineStub) -> Unit,
     private val reportState: suspend (NezhaServiceCoroutineStub, () -> Unit) -> Unit,
     private val dispatchTasks: suspend (NezhaServiceCoroutineStub) -> Unit,
     private val reconnectBackoff: ReconnectBackoffPolicy = ReconnectBackoffPolicy()
@@ -33,9 +34,9 @@ internal class ConnectionSupervisor(
             try {
                 showConnectingStatus()
                 val stub = connection.stub ?: error("gRPC channel is not initialized.")
-                reportInitial(stub)
                 val connectionMarked = AtomicBoolean(false)
                 coroutineScope {
+                    reportInitial(stub)
                     launch {
                         reportState(stub) {
                             // A channel opening is not proof of a working session. Only the first

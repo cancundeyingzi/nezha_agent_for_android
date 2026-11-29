@@ -26,6 +26,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 
+// The deadline includes app_process cold startup and up to one second to confirm group exit.
+internal const val TERMINAL_SIGNAL_TIMEOUT_MS = 5_000L
+
 internal interface TerminalShell {
     val type: String
     suspend fun run(output: suspend (ByteArray) -> Unit)
@@ -142,7 +145,7 @@ internal class ProcessTerminalShell(
             if (pending?.completion?.isCompleted != false) return false
             identity
         } ?: return false
-        val result = signal(target, "INT", 2_000)
+        val result = signal(target, "INT", TERMINAL_SIGNAL_TIMEOUT_MS)
         if (!result.successful) throw IOException("Terminal interrupt could not be delivered")
         return true
     }
@@ -200,9 +203,9 @@ internal class ProcessTerminalShell(
     }
 
     private suspend fun terminateGroup(target: TerminalIdentity): ShellCommandResult {
-        if (exitProof == null) return signal(target, "KILL", 2_000)
+        if (exitProof == null) return signal(target, "KILL", TERMINAL_SIGNAL_TIMEOUT_MS)
         return coroutineScope {
-            val delivery = async(Dispatchers.IO) { signal(target, "KILL", 2_000) }
+            val delivery = async(Dispatchers.IO) { signal(target, "KILL", TERMINAL_SIGNAL_TIMEOUT_MS) }
             // Android 6 ProcessManager waits only for children in its own group. Reap the
             // verified detached child while the signal helper waits for the group to disappear.
             // A zombie, unreadable /proc or failed native wait never counts as exit here.

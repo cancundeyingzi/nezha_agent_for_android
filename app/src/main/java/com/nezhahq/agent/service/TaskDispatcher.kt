@@ -4,7 +4,6 @@ import com.nezhahq.agent.core.mcp.McpPolicy
 import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.task.RemoteCapabilityPolicy
 import com.nezhahq.agent.core.task.TaskTypes
-import com.nezhahq.agent.executor.TaskExecutor
 import com.nezhahq.agent.mcp.McpSession
 import com.nezhahq.agent.util.DashboardSessionWatchdog
 import com.nezhahq.agent.util.Logger
@@ -30,9 +29,7 @@ import proto.Nezha.TaskResult
 internal class TaskDispatcher(
     initialCapabilities: RemoteCapabilities,
     private val createMcpSession: (CoroutineScope, () -> RemoteCapabilities) -> McpSession,
-    private val executeShortTask: suspend (Task, RemoteCapabilities) -> TaskResult = { task, capabilities ->
-        TaskExecutor.executeTask(task, capabilities = capabilities)
-    },
+    private val executeShortTask: suspend (Task, RemoteCapabilities) -> TaskResult,
     private val idleTimeoutMillis: Long = DashboardSessionWatchdog.TASK_IDLE_TIMEOUT_MS,
     private val liveCapabilities: LiveRemoteCapabilities? = null
 ) {

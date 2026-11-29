@@ -4,7 +4,6 @@ import android.content.Context
 import com.nezhahq.agent.util.RootShell
 import com.nezhahq.agent.util.CommandInputStream
 import com.nezhahq.agent.util.ShellCommandResult
-import com.nezhahq.agent.util.shellEscape
 import java.io.File
 import java.io.InputStream
 
@@ -24,8 +23,8 @@ internal interface PrivilegedFileShell {
     /** Runs [command] to completion on its own process. [input] is streamed to its standard input. */
     suspend fun run(command: String, timeoutMillis: Long, input: File? = null): ShellCommandResult
 
-    /** Streams [command]'s standard output, or null when no elevated shell is available. */
-    fun openOutput(command: String): InputStream?
+    /** Streams an eight-byte big-endian length followed by file bytes, or null if elevation is unavailable. */
+    fun openFile(path: String): InputStream?
 
     suspend fun verifyOutput(input: InputStream) = Unit
 }
@@ -41,24 +40,10 @@ internal class RootFileShell(private val context: Context) : PrivilegedFileShell
     override suspend fun run(command: String, timeoutMillis: Long, input: File?): ShellCommandResult =
         RootShell.executeIsolatedResult(command, timeoutMillis, input)
 
-    override fun openOutput(command: String): InputStream? = RootShell.openCommandInputStream(command)
+    override fun openFile(path: String): InputStream? =
+        RootShell.openCommandInputStream(downloadFileCommand(context.applicationInfo.sourceDir, path))
 
     override suspend fun verifyOutput(input: InputStream) {
         if (input is CommandInputStream) input.verifyExit()
     }
 }
-
-/**
- * The size of [path] in bytes, read directly where the app can and through the shell otherwise.
- *
- * Null means the size could not be established, which callers must not treat as empty.
- */
-internal suspend fun PrivilegedFileShell.sizeOf(path: String): Long? {
-    val file = File(path)
-    if (file.exists() && file.canRead()) return file.length()
-    if (!isAuthorized()) return null
-    val result = run("stat -c %s ${shellEscape(path)}", SIZE_QUERY_TIMEOUT_MILLIS)
-    return if (result.successful) result.output.trim().toLongOrNull() else null
-}
-
-private const val SIZE_QUERY_TIMEOUT_MILLIS = 5_000L

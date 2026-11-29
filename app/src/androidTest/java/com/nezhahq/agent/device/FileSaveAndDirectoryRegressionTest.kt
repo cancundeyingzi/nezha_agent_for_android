@@ -173,20 +173,24 @@ class FileSaveAndDirectoryRegressionTest {
         val directory = newDirectory()
         try {
             for (shellMode in listOf(false, true)) {
-                val target = File(directory, "target-$shellMode.bin").apply { writeText("old") }
-                Os.chmod(target.path, 493)
-                val before = Os.stat(target.path)
-                val contextBefore = fileContext(target)
-                val header = byteArrayOf(2) + ByteBuffer.allocate(8).putLong(3).array() + target.path.toByteArray()
-                val result = exchange(directory, listOf(header, "new".toByteArray()), shellMode)
-                assertEquals(result.toString(Charsets.UTF_8), "NZUP", result.toString(Charsets.UTF_8))
-                assertEquals("new", target.readText())
-                val after = Os.stat(target.path)
-                assertNotEquals(before.st_ino, after.st_ino)
-                assertEquals(before.st_mode, after.st_mode)
-                assertEquals(before.st_uid, after.st_uid)
-                assertEquals(before.st_gid, after.st_gid)
-                assertEquals(contextBefore, fileContext(target))
+                // Existing 0600 and 07755 targets. A replacement inherits only the old rwx bits.
+                for (mode in listOf(0x180, 0xfed)) {
+                    val target = File(directory, "target-$shellMode-$mode.bin").apply { writeText("old") }
+                    Os.chmod(target.path, mode)
+                    val before = Os.stat(target.path)
+                    assertEquals(mode, before.st_mode and 0xfff)
+                    val contextBefore = fileContext(target)
+                    val header = byteArrayOf(2) + ByteBuffer.allocate(8).putLong(3).array() + target.path.toByteArray()
+                    val result = exchange(directory, listOf(header, "new".toByteArray()), shellMode)
+                    assertEquals(result.toString(Charsets.UTF_8), "NZUP", result.toString(Charsets.UTF_8))
+                    assertEquals("new", target.readText())
+                    val after = Os.stat(target.path)
+                    assertNotEquals(before.st_ino, after.st_ino)
+                    assertEquals(mode and 0x1ff, after.st_mode and 0xfff)
+                    assertEquals(before.st_uid, after.st_uid)
+                    assertEquals(before.st_gid, after.st_gid)
+                    assertEquals(contextBefore, fileContext(target))
+                }
                 val fresh = File(directory, "fresh-$shellMode.bin")
                 val freshHeader = byteArrayOf(2) + ByteBuffer.allocate(8).putLong(3).array() + fresh.path.toByteArray()
                 val freshResult = exchange(directory, listOf(freshHeader, "new".toByteArray()), shellMode)
@@ -280,7 +284,7 @@ class FileSaveAndDirectoryRegressionTest {
     private fun newDirectory() = File(deviceApplication.cacheDir, "file-semantics-${UUID.randomUUID()}").apply { check(mkdir()) }
 
     private suspend fun fileContext(file: File): String {
-        val result = shell("ls -Zd '${file.path}'", 5_000)
+        val result = shell("/system/bin/toybox ls -Zd '${file.path}'", 5_000)
         assertTrue(result.successful)
         return result.output.substringBefore(' ')
     }
@@ -321,7 +325,7 @@ class FileSaveAndDirectoryRegressionTest {
             override suspend fun run(command: String, timeoutMillis: Long, input: File?): ShellCommandResult {
                 return shell(command, timeoutMillis, input)
             }
-            override fun openOutput(command: String): InputStream? = error("Unexpected download")
+            override fun openFile(path: String): InputStream? = error("Unexpected download")
         }
         val writer = if (shellMode) UploadTargetWriter(adapter) { _, _ -> throw IOException("exercise shell") }
             else if (commitRace) UploadTargetWriter(adapter) { source, target ->

@@ -6,6 +6,7 @@ import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.core.task.TaskTypes
 import com.nezhahq.agent.executor.TaskExecutor
+import com.nezhahq.agent.executor.executeTask
 import com.nezhahq.agent.mcp.McpSession
 import com.nezhahq.agent.mcp.McpTaskBackend
 import com.nezhahq.agent.mcp.transport.OwnedMcpResult
@@ -359,7 +360,7 @@ class RuntimeComponentIntegrationTest {
             McpSession(scope, capabilities, backend).also { registrations += it }
         }, shortTask, idleMillis, liveCapabilities)
         private val supervisor = ConnectionSupervisor(connection, { _, _ -> },
-            reportInitial = { reporter.reportInitial {} },
+            reportInitial = { reporter.reportInitial(this) {} },
             reportState = { _, onReceipt ->
                 reporter.reportState({ states -> flow {
                     stateStarts++

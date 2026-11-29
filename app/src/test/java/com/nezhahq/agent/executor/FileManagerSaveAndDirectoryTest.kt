@@ -119,7 +119,7 @@ class FileManagerSaveAndDirectoryTest {
         override fun canonicalTargetCommand() = "test-canonical"
         override fun directoryListCommand(path: String) = "test-list $path"
         override suspend fun run(command: String, timeoutMillis: Long, input: File?) = run(command, timeoutMillis, input)
-        override fun openOutput(command: String): InputStream? = error("Unexpected download")
+        override fun openFile(path: String): InputStream? = error("Unexpected download")
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

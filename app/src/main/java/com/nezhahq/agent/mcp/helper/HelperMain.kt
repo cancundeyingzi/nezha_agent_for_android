@@ -41,7 +41,7 @@ object HelperMain {
     }
 }
 
-private class AndroidHelperIsolation : HelperIsolation {
+internal class AndroidHelperIsolation : HelperIsolation {
     private val ownedGroup = AtomicInteger(0)
     private val terminating = AtomicBoolean(false)
 

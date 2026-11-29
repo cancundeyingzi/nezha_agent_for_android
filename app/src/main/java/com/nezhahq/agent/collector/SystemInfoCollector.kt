@@ -40,6 +40,7 @@ object SystemInfoCollector {
         gpuCollector: GpuCollector,
         isRootMode: Boolean
     ): Host {
+        gpuCollector.hardwareInfo.start()
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)

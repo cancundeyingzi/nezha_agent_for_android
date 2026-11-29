@@ -26,12 +26,12 @@ class FileDownloadIntegrityTest {
             val opened = mutableListOf<String>()
             var inputClosed = false
             val source = object : DownloadFileSource {
-                override suspend fun size(path: String) = declared
-                override suspend fun open(path: String): InputStream {
+                override suspend fun open(path: String): OpenedDownload {
                     opened += path
-                    return object : ByteArrayInputStream(bytes.toByteArray()) {
+                    val input = object : ByteArrayInputStream(bytes.toByteArray()) {
                         override fun close() { inputClosed = true; super.close() }
                     }
+                    return OpenedDownload(input) { declared }
                 }
                 override suspend fun verifyComplete(input: InputStream) {
                     if (failedExit) throw IOException("reader exit 1")
@@ -46,23 +46,47 @@ class FileDownloadIntegrityTest {
         }
     }
 
+    @Test fun legacyErrorCanNeverBeAcceptedAsTheLastContentChunk() = runBlocking {
+        val relayChunk = 1024 * 1024
+        val maxErrorFrame = 16 * 1024
+        suspend fun failedDownload(declared: Int): List<ByteArray> = exchange(object : DownloadFileSource {
+            override suspend fun open(path: String) =
+                OpenedDownload(ByteArrayInputStream(ByteArray(declared))) { declared.toLong() }
+            override suspend fun verifyComplete(input: InputStream) {
+                throw IOException("x".repeat(maxErrorFrame))
+            }
+        })
+        val usualErrorSize = failedDownload(1).last().size
+        assertTrue(usualErrorSize in 5..maxErrorFrame)
+        for (sent in listOf(0, relayChunk)) {
+            val declared = sent + usualErrorSize
+            val output = failedDownload(declared)
+            assertEquals(sent, output.drop(2).dropLast(1).sumOf { it.size })
+            val error = output.last()
+            assertTrue(error.toString(Charsets.UTF_8).startsWith("NERR"))
+            assertTrue(error.size in 5..maxErrorFrame)
+            assertNotEquals(declared - sent, error.size)
+        }
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private suspend fun exchange(source: DownloadFileSource): List<ByteArray> {
         val output = mutableListOf<ByteArray>()
+        val halfClosed = CompletableDeferred<Unit>()
         val manager = FileManager(ContextWrapper(null), "integrity", { outgoing -> channelFlow {
-            val completed = CompletableDeferred<Unit>()
-            val collector = launch { outgoing.collect {
-                output += it.data.toByteArray()
-                if (it.data.toStringUtf8().startsWith("NERR")) completed.complete(Unit)
-            } }
+            val collector = launch {
+                outgoing.collect { output += it.data.toByteArray() }
+                halfClosed.complete(Unit)
+            }
             try {
                 for (path in listOf("first", "second")) {
                     send(IOStreamData.newBuilder().setData(ByteString.copyFrom(byteArrayOf(1) + path.toByteArray())).build())
                 }
-                withTimeout(5_000) { completed.await() }
+                withTimeout(5_000) { halfClosed.await() }
             } finally { collector.cancel() }
         } }, downloads = source)
         withTimeout(5_000) { manager.run() }
+        assertTrue("v1 did not close the outgoing stream after NERR", halfClosed.isCompleted)
         return output
     }
 }

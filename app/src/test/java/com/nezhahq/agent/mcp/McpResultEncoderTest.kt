@@ -6,6 +6,7 @@ import com.nezhahq.agent.core.mcp.*
 import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.task.TaskTypes
 import com.nezhahq.agent.executor.TaskExecutor
+import com.nezhahq.agent.executor.executeTask
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule

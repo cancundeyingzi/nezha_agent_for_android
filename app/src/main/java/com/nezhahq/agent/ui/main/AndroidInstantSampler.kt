@@ -2,19 +2,25 @@ package com.nezhahq.agent.ui.main
 
 import android.content.Context
 import com.nezhahq.agent.collector.GpuCollector
+import com.nezhahq.agent.collector.GpuHardwareInfoCache
 import com.nezhahq.agent.collector.SystemInfoCollector
 import com.nezhahq.agent.collector.SystemStateCollector
+import com.nezhahq.agent.collector.processGpuHardwareInfoCache
 import com.nezhahq.agent.util.RootShell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-internal class AndroidInstantSampler(context: Context) {
+internal class AndroidInstantSampler(
+    context: Context,
+    private val gpuInfo: GpuHardwareInfoCache = processGpuHardwareInfoCache
+) {
     private val context = context.applicationContext
 
     suspend fun sample(): String = withContext(Dispatchers.IO) {
         val ctx = context
-        val gpuCollector = GpuCollector()
+        val gpuCollector = GpuCollector(hardwareInfo = gpuInfo)
+        gpuInfo.start()
         val collector = SystemStateCollector(ctx, gpuCollector, Dispatchers.IO)
         val isPrivileged = RootShell.isAuthorized()
 
@@ -56,7 +62,7 @@ internal class AndroidInstantSampler(context: Context) {
             appendLine("▸ 进程数: ${state.processCount}")
             appendLine("▸ 温度: ${state.temperaturesList.firstOrNull()?.let { "${it.name} ${it.temperature}°C" } ?: "N/A"}")
             // GPU 信息
-            val gpuName = gpuCollector.getGpuNames().firstOrNull()
+            val gpuName = hostInfo.gpuList.firstOrNull()
             appendLine("▸ GPU: ${gpuName ?: "N/A"}")
             val gpuUsages = state.gpuList
             appendLine("▸ GPU 使用率: ${

@@ -41,10 +41,10 @@ class ApplicationHelperLauncher internal constructor(
                 ApplicationHelperLease.start(uid, AndroidApplicationProcessControl, owner = owner) { processStarter(builder) }
             } catch (failure: HelperFailure) {
                 throw failure
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 throw HelperFailure(McpBusinessError(
                     McpErrorCode.CAPABILITY_UNAVAILABLE, "Application app_process helper could not be started"
-                ))
+                )).also { it.initCause(failure) }
             }
         }
     }
@@ -54,7 +54,7 @@ class ApplicationHelperLauncher internal constructor(
     }
 }
 
-private object AndroidApplicationProcessControl : ApplicationProcessControl {
+internal object AndroidApplicationProcessControl : ApplicationProcessControl {
     override fun prepareExitProof(expectedUid: Int): ApplicationProcessExitFactory =
         if (Build.VERSION.SDK_INT == 23) Api23ChildReaper.prepare(expectedUid)
         else ApplicationProcessExitFactory(::javaProcessExitProof)

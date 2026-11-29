@@ -84,10 +84,15 @@ internal fun privilegedSaveScript(targetPath: String, expectedBytes: Long, commi
             if [ "${'$'}(stat -c '%u:%g' "${'$'}stage")" != "${'$'}2:${'$'}3" ]; then
                 chown "${'$'}2:${'$'}3" "${'$'}stage" || exit 73
             fi
-            chmod "${'$'}1" "${'$'}stage" || exit 73
-            context=${'$'}(ls -Zd "${'$'}target") || exit 73
+            case "${'$'}1" in
+                [0-7][0-7][0-7][0-7]) mode=${'$'}{1#?} ;;
+                [0-7]|[0-7][0-7]|[0-7][0-7][0-7]) mode=${'$'}1 ;;
+                *) exit 73 ;;
+            esac
+            chmod "${'$'}mode" "${'$'}stage" || exit 73
+            context=${'$'}(/system/bin/toybox ls -Zd "${'$'}target") || exit 73
             context=${'$'}{context%% *}
-            staged_context=${'$'}(ls -Zd "${'$'}stage") || exit 73
+            staged_context=${'$'}(/system/bin/toybox ls -Zd "${'$'}stage") || exit 73
             staged_context=${'$'}{staged_context%% *}
             if [ "${'$'}context" != "${'$'}staged_context" ]; then
                 chcon "${'$'}context" "${'$'}stage" || exit 73
@@ -150,14 +155,14 @@ private suspend fun preserveUploadAttributes(target: File, staging: File) {
     if (original.st_uid != staged.st_uid || original.st_gid != staged.st_gid) {
         Os.chown(staging.path, original.st_uid, original.st_gid)
     }
-    Os.chmod(staging.path, original.st_mode and 4095)
+    Os.chmod(staging.path, original.st_mode and 0x1ff) // Inherit rwx bits only (0777).
     if (Build.VERSION.SDK_INT >= 26) {
         Api26UploadFileContexts.preserve(target, staging)
     } else {
         val process = ProcessBuilder("/system/bin/sh").redirectErrorStream(true).start()
         val script = """
-            original=${'$'}(ls -Zd ${shellEscape(target.path)}) || exit 1
-            staged=${'$'}(ls -Zd ${shellEscape(staging.path)}) || exit 1
+            original=${'$'}(/system/bin/toybox ls -Zd ${shellEscape(target.path)}) || exit 1
+            staged=${'$'}(/system/bin/toybox ls -Zd ${shellEscape(staging.path)}) || exit 1
             [ "${'$'}{original%% *}" = "${'$'}{staged%% *}" ]
         """.trimIndent()
         val result = executeIsolatedShellCommand(process, script, 5_000, { ShellSession.destroyProcess(process) })

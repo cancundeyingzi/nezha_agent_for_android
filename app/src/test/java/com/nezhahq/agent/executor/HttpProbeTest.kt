@@ -1,18 +1,15 @@
 package com.nezhahq.agent.executor
 
+import com.nezhahq.agent.LoopbackHttpServer
 import com.nezhahq.agent.SilentLoggerRule
 import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.task.TaskTypes
 import com.nezhahq.agent.util.awaitResult
 import com.nezhahq.agent.util.awaitResultWithin
 import java.io.IOException
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -28,7 +25,7 @@ class HttpProbeTest {
     @get:Rule val logger = SilentLoggerRule()
 
     @Test fun actualHttpTaskReportsSuccessAndHttpFailure() = runBlocking {
-        for (code in listOf(204, 503)) LocalServer { socket ->
+        for (code in listOf(204, 503)) LoopbackHttpServer { socket ->
             socket.getOutputStream().write("HTTP/1.1 $code Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
         }.use { server ->
             val result = withTimeout(5_000) { TaskExecutor.executeTask(task(server.url), RemoteCapabilities()) }
@@ -40,7 +37,7 @@ class HttpProbeTest {
 
     @Test fun cancellingAnActualHttpTaskClosesThePeerAndJoinsWellBeforeItsNetworkTimeout() = runBlocking {
         val peerClosed = CompletableDeferred<Unit>()
-        LocalServer { socket ->
+        LoopbackHttpServer { socket ->
             try {
                 assertEquals(-1, socket.getInputStream().read())
             } catch (_: SocketException) {
@@ -58,7 +55,7 @@ class HttpProbeTest {
     }
 
     @Test fun totalDeadlineAlsoCancelsACallStillQueuedInsideOkHttp() = runBlocking {
-        LocalServer { socket ->
+        LoopbackHttpServer { socket ->
             try { socket.getInputStream().read() } catch (_: SocketException) {}
         }.use { server ->
             val client = createMonitoringClient().newBuilder().dispatcher(okhttp3.Dispatcher().apply {
@@ -84,7 +81,7 @@ class HttpProbeTest {
 
     @Test fun tricklingHeadersCannotExtendTheTotalDeadline() = runBlocking {
         val writes = AtomicInteger()
-        LocalServer { socket ->
+        LoopbackHttpServer { socket ->
             val output = socket.getOutputStream()
             output.write("HTTP/1.1 200 OK\r\nX-Trickle: ".toByteArray())
             try {
@@ -110,34 +107,4 @@ class HttpProbeTest {
     }
 
     private fun task(url: String) = Task.newBuilder().setId(1).setType(TaskTypes.HTTP_GET).setData(url).build()
-
-    private class LocalServer(private val respond: (Socket) -> Unit) : AutoCloseable {
-        private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5_000 }
-        val url = "http://127.0.0.1:${server.localPort}/probe"
-        val received = CompletableDeferred<Unit>()
-        @Volatile private var peer: Socket? = null
-        @Volatile private var failure: Throwable? = null
-        private val worker = thread(isDaemon = true, name = "probe-test-server") {
-            try {
-                server.accept().use { socket ->
-                    peer = socket
-                    socket.soTimeout = 5_000
-                    val reader = socket.getInputStream().bufferedReader()
-                    while (!reader.readLine().isNullOrEmpty()) Unit
-                    received.complete(Unit)
-                    respond(socket)
-                }
-            } catch (error: Throwable) {
-                failure = error
-                received.completeExceptionally(error)
-            }
-        }
-        fun assertNoFailure() { failure?.let { throw AssertionError("loopback server failed", it) } }
-        override fun close() {
-            peer?.close()
-            server.close()
-            worker.join(5_000)
-            assertFalse("server thread leaked", worker.isAlive)
-        }
-    }
 }

@@ -62,7 +62,8 @@ internal class AgentRuntime(
     fetchGeoIp: suspend () -> GeoIP? = GeoIpCollector::fetchGeoIP,
     private val prepareUploads: suspend (File) -> Unit = ::cleanupStaleUploads,
     tcpConnector: TcpConnector = TcpConnector.shared,
-    liveCapabilities: LiveRemoteCapabilities? = null
+    liveCapabilities: LiveRemoteCapabilities? = null,
+    private val gpuCollector: GpuCollector = GpuCollector()
 ) : AgentRuntimeHandle {
     private val appContext = context.applicationContext
     private val lifecycleLock = Any()
@@ -74,7 +75,6 @@ internal class AgentRuntime(
     private val keepAliveController = keepAliveFactory.create(appContext, scope)
     private val helperLifecycle = HelperLifecycleOwner()
     private val terminalSessions = TerminalSessionOwner()
-    private val gpuCollector = GpuCollector()
     private val gpuUsageSampler = GpuUsageSampler(
         gpuCollector::getGpuUsages, SystemClock::elapsedRealtime, DashboardSessionWatchdog.STATE_REPORT_INTERVAL_MS
     )
@@ -91,6 +91,7 @@ internal class AgentRuntime(
         },
         collectState = { stateCollector.getState(RootShell.isAuthorized()) },
         fetchGeoIp = fetchGeoIp,
+        awaitGpuName = gpuCollector.hardwareInfo::awaitName,
         currentGeoIpReporter = {
             val stub = grpcConnection.stub
             if (stub == null) null else { geoIp -> stub.reportGeoIP(geoIp); Unit }
@@ -109,13 +110,14 @@ internal class AgentRuntime(
     private val taskDispatcher = TaskDispatcher(config.remoteCapabilities, { streamScope, capabilities ->
         McpSession(streamScope, capabilities, mcpBackend)
     }, executeShortTask = { task, capabilities ->
-        TaskExecutor.executeTask(task, capabilities, tcpConnector)
+        TaskExecutor.executeTask(task, capabilities, appContext.applicationInfo.sourceDir, tcpConnector)
     }, liveCapabilities = liveCapabilities)
     private val connectionSupervisor = ConnectionSupervisor(
         connection = grpcConnection,
         statusSink = statusSink,
         reportInitial = { stub ->
             metricReporter.reportInitial(
+                sessionScope = this,
                 reportHost = { stub.reportSystemInfo2(it) }
             )
         },

@@ -1,11 +1,5 @@
 package com.nezhahq.agent.collector
 
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.EGLSurface
-import android.opengl.GLES20
 import android.os.Build
 import android.os.SystemClock
 import com.nezhahq.agent.util.Logger
@@ -23,7 +17,7 @@ private const val GPU_SYSFS_SCAN_TIMEOUT_MS = 1_500L
 private const val PRIVILEGED_UNAVAILABLE_RETRY_MS = 30_000L
 
 // 硬件名称和厂商在 App 进程期间不变，Runtime 重建复用成功查询。
-private val processGpuHardwareInfoCache = GpuHardwareInfoCache()
+internal val processGpuHardwareInfoCache = GpuHardwareInfoCache(::queryGpuInfoViaEgl)
 
 /** GPU 使用率的采集方案，按探测优先级由高到低排列。 */
 internal enum class GpuCollectionStrategy {
@@ -174,7 +168,7 @@ internal class GpuDumpsysThrottle(
  * （而非 synchronized，因为临界区内含挂起调用），保证探测只跑一次。
  *
  * ## 性能设计
- * - GPU 名称：首次调用时采集并永久缓存（硬件不变）
+ * - GPU 名称：进程级后台查询，成功后永久缓存（硬件不变）
  * - sysfs 路径：首次采集时探测并缓存，后续直接读取
  * - P2 dumpsys：**采样周期不变**（调用方仍是每 2 秒调用一次），只是内部按时间戳节流——
  *   5 秒内的重复调用直接复用上次结果、不再执行 dumpsys，所以面板上这一项的实际刷新
@@ -185,7 +179,8 @@ internal class GpuDumpsysThrottle(
  */
 class GpuCollector internal constructor(
     monotonicTimeMs: () -> Long = { SystemClock.elapsedRealtime() },
-    privilegedUnavailableRetryMs: Long = PRIVILEGED_UNAVAILABLE_RETRY_MS
+    privilegedUnavailableRetryMs: Long = PRIVILEGED_UNAVAILABLE_RETRY_MS,
+    internal val hardwareInfo: GpuHardwareInfoCache = processGpuHardwareInfoCache
 ) {
 
     /**
@@ -204,12 +199,6 @@ class GpuCollector internal constructor(
     // ══════════════════════════════════════════════════════════════════════════
     // 缓存字段（@Volatile 保证多线程可见性）
     // ══════════════════════════════════════════════════════════════════════════
-
-    /** 缓存的 GPU 渲染器名称（GL_RENDERER），如 "Adreno (TM) 730" */
-    @Volatile private var cachedGpuName: String? = null
-
-    /** 缓存的 GPU 厂商名称（GL_VENDOR），如 "Qualcomm"，用于路径优先匹配 */
-    @Volatile private var cachedGpuVendor: String? = null
 
     private class ModeState(monotonicTimeMs: () -> Long) {
         @Volatile var sysfsPath: String? = null
@@ -235,26 +224,14 @@ class GpuCollector internal constructor(
      * 获取 GPU 型号名称列表。
      *
      * 通过 EGL14 创建离屏上下文，调用 GLES20.glGetString(GL_RENDERER)。
-     * 首次调用时采集并永久缓存，后续直接返回缓存值。
+     * 冷缓存时启动后台查询并立即返回，后续读取进程内共享的结果。
      * Android 设备通常只有 1 个 GPU，返回列表长度为 1。
      *
      * @return GPU 名称列表，采集失败返回空列表
      */
     fun getGpuNames(): List<String> {
-        // 快速路径：已缓存直接返回
-        cachedGpuName?.let { return listOf(it) }
-
-        // 实例锁保护缓存发布，进程缓存合并跨实例查询。
-        synchronized(this) {
-            // 双重检查锁
-            cachedGpuName?.let { return listOf(it) }
-
-            val gpuInfo = processGpuHardwareInfoCache.getOrQuery(::queryGpuInfoViaEgl)
-                ?: return emptyList()
-            cachedGpuVendor = gpuInfo.second
-            cachedGpuName = gpuInfo.first
-            return listOf(cachedGpuName!!)
-        }
+        hardwareInfo.start()
+        return listOfNotNull(hardwareInfo.cachedInfo?.first)
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -294,119 +271,6 @@ class GpuCollector internal constructor(
 
     private fun stateFor(isPrivileged: Boolean): ModeState {
         return if (isPrivileged) privilegedState else normalState
-    }
-
-    // ══════════════════════════════════════════════════════════════════════════
-    // 私有：EGL GPU 信息查询
-    // ══════════════════════════════════════════════════════════════════════════
-
-    /**
-     * 通过 EGL14 创建离屏上下文获取 GPU 信息。
-     *
-     * 创建 pbuffer surface（无需可见窗口），调用 GLES20.glGetString()
-     * 获取 GPU 渲染器名称和厂商名称，采集完成后立即释放所有 EGL 资源。
-     *
-     * @return Pair(GL_RENDERER, GL_VENDOR)，失败返回 null
-     */
-    private fun queryGpuInfoViaEgl(): Pair<String, String>? {
-        var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
-        var context: EGLContext = EGL14.EGL_NO_CONTEXT
-        var surface: EGLSurface = EGL14.EGL_NO_SURFACE
-
-        try {
-            // 1. 获取 EGL 默认显示设备
-            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (display == EGL14.EGL_NO_DISPLAY) {
-                Logger.i("GpuCollector: EGL 默认显示设备不可用")
-                return null
-            }
-
-            // 2. 初始化 EGL
-            val version = IntArray(2)
-            if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
-                Logger.i("GpuCollector: EGL 初始化失败")
-                return null
-            }
-
-            // 3. 选择 EGL 配置（最小化需求：GLES2 + pbuffer 支持）
-            val configAttribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_NONE
-            )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val numConfigs = IntArray(1)
-            val chosen = EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0)
-            // 三个条件都满足才算拿到配置；收进局部变量后后续两处直接使用，无需 !!
-            val config = configs[0]?.takeIf { chosen && numConfigs[0] > 0 }
-            if (config == null) {
-                Logger.i("GpuCollector: EGL 配置选择失败")
-                return null
-            }
-
-            // 4. 创建 1x1 pbuffer surface（离屏，无需可见窗口）
-            val surfaceAttribs = intArrayOf(
-                EGL14.EGL_WIDTH, 1,
-                EGL14.EGL_HEIGHT, 1,
-                EGL14.EGL_NONE
-            )
-            surface = EGL14.eglCreatePbufferSurface(display, config, surfaceAttribs, 0)
-            if (surface == EGL14.EGL_NO_SURFACE) {
-                Logger.i("GpuCollector: EGL pbuffer surface 创建失败")
-                return null
-            }
-
-            // 5. 创建 GLES2 上下文
-            val contextAttribs = intArrayOf(
-                EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
-                EGL14.EGL_NONE
-            )
-            context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-            if (context == EGL14.EGL_NO_CONTEXT) {
-                Logger.i("GpuCollector: EGL 上下文创建失败")
-                return null
-            }
-
-            // 6. 绑定上下文到当前线程
-            if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
-                Logger.i("GpuCollector: EGL makeCurrent 失败")
-                return null
-            }
-
-            // 7. 查询 GPU 信息
-            val renderer = GLES20.glGetString(GLES20.GL_RENDERER) ?: "unknown"
-            val vendor = GLES20.glGetString(GLES20.GL_VENDOR) ?: "unknown"
-
-            Logger.i("GpuCollector: GPU 型号检测成功")
-            return Pair(renderer, vendor)
-        } catch (e: Exception) {
-            Logger.e("GpuCollector: EGL GPU 信息查询异常", e)
-            return null
-        } finally {
-            // 8. 确保释放所有 EGL 资源（无论成功与否）
-            try {
-                if (display != EGL14.EGL_NO_DISPLAY) {
-                    EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                    if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
-                    if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
-                    EGL14.eglTerminate(display)
-                }
-            } catch (e: Exception) {
-                Logger.e("GpuCollector: EGL 资源释放异常", e)
-            } finally {
-                // 最后一次 EGL 调用，避免后续查询重新创建线程状态。
-                try {
-                    if (!EGL14.eglReleaseThread()) {
-                        Logger.e("GpuCollector: EGL 线程状态释放失败 (eglReleaseThread)")
-                    }
-                } catch (e: Exception) {
-                    Logger.e("GpuCollector: EGL 线程状态释放异常 (eglReleaseThread)", e)
-                }
-            }
-        }
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -551,7 +415,7 @@ class GpuCollector internal constructor(
      * @return 解析出的 GPU 使用率，所有路径均失败返回 null
      */
     private fun probeKnownPaths(state: ModeState): Double? {
-        val vendor = cachedGpuVendor?.lowercase() ?: ""
+        val vendor = hardwareInfo.cachedInfo?.second?.lowercase() ?: ""
 
         // 优先匹配 GL_VENDOR 对应的路径
         val sortedEntries = KNOWN_SYSFS_ENTRIES.sortedByDescending { entry ->
