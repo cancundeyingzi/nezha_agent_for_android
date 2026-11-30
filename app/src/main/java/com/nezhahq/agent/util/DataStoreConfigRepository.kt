@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import com.nezhahq.agent.core.config.ConfigRepository
 import com.nezhahq.agent.core.config.StorageStatus
+import com.nezhahq.agent.core.mcp.McpFsPath
 import com.nezhahq.agent.core.model.AgentConfig
 import com.nezhahq.agent.core.model.AutoStartState
 import com.nezhahq.agent.core.model.ConnectionDraft
@@ -31,14 +32,14 @@ class DataStoreConfigRepository(context: Context) : ConfigRepository {
         AgentConfig(
             server = draft.server, port = draft.port, secret = draft.secret, uuid = draft.uuid,
             useTls = draft.useTls, rootMode = draft.rootMode,
-            keepAlive = tools(values), remoteCapabilities = capabilities(values)
+            keepAlive = tools(values), remoteCapabilities = values.remoteCapabilities()
         )
     }
 
     override fun hasCompleteConnection(): Boolean = ConfigurationStorageCoordinator.hasCompleteConnection(values())
     override fun loadConnectionDraft(): ConnectionDraft = connection(values())
     override fun loadToolSettings(): KeepAliveSettings = tools(values())
-    override fun loadRemoteCapabilities(): RemoteCapabilities = capabilities(values())
+    override fun loadRemoteCapabilities(): RemoteCapabilities = values().remoteCapabilities()
     override fun loadAutoStartState(): AutoStartState = values().let {
         AutoStartState(it.boolean("enable_auto_start"), it.boolean("has_shown_auto_start_prompt"))
     }
@@ -61,11 +62,6 @@ class DataStoreConfigRepository(context: Context) : ConfigRepository {
     private fun tools(values: ConfigurationValues): KeepAliveSettings = KeepAliveSettings(
         audio = values.boolean("enable_keep_alive_audio"), overlay = values.boolean("enable_float_window"),
         vpn = VpnTrafficCompatibility.normalize(values.boolean("enable_vpn_traffic"), Build.VERSION.SDK_INT)
-    )
-    private fun capabilities(values: ConfigurationValues): RemoteCapabilities = RemoteCapabilities(
-        shellEnabled = values.boolean("enable_remote_command"),
-        fileManagerEnabled = values.boolean("enable_remote_file_manager"),
-        natEnabled = values.boolean("enable_remote_nat")
     )
     override fun saveConnection(draft: ConnectionDraft): Result<Unit> = runCatching {
         requirePersisted(
@@ -98,13 +94,12 @@ class DataStoreConfigRepository(context: Context) : ConfigRepository {
         capability: RemoteCapability,
         enabled: Boolean
     ): Result<Unit> = runCatching {
-        val persisted = when (capability) {
-            RemoteCapability.SHELL -> ConfigStore.setEnableRemoteCommand(context, enabled)
-            RemoteCapability.FILE_MANAGER ->
-                ConfigStore.setEnableRemoteFileManager(context, enabled)
-            RemoteCapability.NAT -> ConfigStore.setEnableRemoteNat(context, enabled)
-        }
-        requirePersisted(persisted, "${capability.name.lowercase()} capability")
+        requirePersisted(ConfigStore.setRemoteCapability(context, capability, enabled), "${capability.name.lowercase()} capability")
+    }
+
+    override fun saveMcpWorkDirectory(directory: String): Result<Unit> = runCatching {
+        require(McpFsPath.isValidWorkDirectory(directory)) { "Invalid MCP work directory." }
+        requirePersisted(ConfigStore.setMcpWorkDirectory(context, directory), "MCP work directory")
     }
 
     override fun saveAutoStart(enabled: Boolean): Result<Unit> = runCatching {
@@ -136,5 +131,31 @@ class DataStoreConfigRepository(context: Context) : ConfigRepository {
         if (!persisted) {
             throw IOException("Unable to persist $description.")
         }
+    }
+}
+
+internal const val MCP_WORK_DIRECTORY_KEY = "mcp_work_directory"
+internal val RemoteCapability.storageKey: String
+    get() = when (this) {
+        RemoteCapability.SHELL -> "enable_remote_command"
+        RemoteCapability.FILE_MANAGER -> "enable_remote_file_manager"
+        RemoteCapability.NAT -> "enable_remote_nat"
+        RemoteCapability.MCP_WRITE -> "enable_mcp_write"
+        RemoteCapability.MCP_DELETE -> "enable_mcp_delete"
+        RemoteCapability.MCP_RECURSIVE_DELETE -> "enable_mcp_recursive_delete"
+        RemoteCapability.CONFIG_QUERY -> "enable_remote_config_query"
+    }
+
+/** Neither of the legacy SharedPreferences formats ever exposed these local grants. */
+internal fun ConfigurationValues.withoutNewRemoteGrants(): ConfigurationValues = ConfigurationValues.from(
+    entries - listOf(RemoteCapability.MCP_WRITE.storageKey, RemoteCapability.MCP_DELETE.storageKey,
+        RemoteCapability.MCP_RECURSIVE_DELETE.storageKey, RemoteCapability.CONFIG_QUERY.storageKey, MCP_WORK_DIRECTORY_KEY)
+)
+
+/** Missing keys in existing encrypted documents carry no additional permissions. */
+internal fun ConfigurationValues.remoteCapabilities(): RemoteCapabilities {
+    val directory = string(MCP_WORK_DIRECTORY_KEY).takeIf(McpFsPath::isValidWorkDirectory).orEmpty()
+    return RemoteCapability.entries.fold(RemoteCapabilities(mcpWorkDirectory = directory)) { grants, capability ->
+        grants.withCapability(capability, boolean(capability.storageKey))
     }
 }

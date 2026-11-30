@@ -106,14 +106,51 @@ class RuntimeTcpDeadlineRegressionTest {
         }
     }
 
-    private fun runtime(connection: ScriptedConnection, connector: TcpConnector): AgentRuntime {
+    @Test fun workspaceTasksUseTheRealDispatcherAndApplicationWorkspace() = runBlocking {
+        val workspace = java.io.File(deviceApplication.filesDir, "mcp-workspace").apply { mkdir() }
+        val directory = java.io.File(workspace, java.util.UUID.randomUUID().toString()).apply { check(mkdir()) }
+        val file = java.io.File(directory, "note.txt")
+        val grants = RemoteCapabilities(fileManagerEnabled = true, mcpWriteEnabled = true,
+            mcpDeleteEnabled = true, mcpWorkDirectory = directory.path, configQueryEnabled = true)
+        suspend fun call(type: Long, data: String): Nezha.TaskResult {
+            val task = Nezha.Task.newBuilder().setId(1).setType(type).setData(data).build()
+            val connection = ScriptedConnection(listOf(task))
+            val runtime = runtime(connection, TcpConnector(resolve = { loopback }), grants)
+            return try {
+                runtime.start()
+                withTimeout(15_000) { connection.tcpResult.await() }
+            } finally { withTimeout(10_000) { runtime.stop() } }
+        }
+        try {
+            val config = call(TaskTypes.REPORT_CONFIG, "")
+            assertFalse("Plaintext must reject config query", config.successful)
+            val created = call(TaskTypes.FS_WRITE, org.json.JSONObject()
+                .put("path", file.path).put("content", "hello").toString())
+            assertTrue(created.data, created.successful)
+            val fields = org.json.JSONObject(created.data)
+            if (fields.optString("error") == "capability_unavailable" && android.os.Build.VERSION.SDK_INT <= 25) {
+                assertFalse(file.exists())
+            } else {
+                assertFalse(created.data, fields.has("error"))
+                assertEquals(5, fields.getInt("size"))
+                assertEquals("hello", file.readText())
+                val removed = call(TaskTypes.FS_DELETE, org.json.JSONObject().put("path", file.path).toString())
+                assertTrue(removed.data, removed.successful)
+                assertEquals(1, org.json.JSONObject(removed.data).getInt("deleted_count"))
+                assertFalse(file.exists())
+            }
+        } finally { file.delete(); directory.delete() }
+    }
+
+    private fun runtime(connection: ScriptedConnection, connector: TcpConnector,
+                        grants: RemoteCapabilities = RemoteCapabilities(natEnabled = true)): AgentRuntime {
         val disabled = object : KeepAliveResource {
             override suspend fun setEnabled(enabled: Boolean) = Unit
             override suspend fun close() = Unit
         }
         return AgentRuntime(deviceApplication,
             AgentConfig("127.0.0.1", 12345, "synthetic", "tcp-deadline-regression", false, false,
-                remoteCapabilities = RemoteCapabilities(natEnabled = true)),
+                remoteCapabilities = grants),
             statusSink = { _, _ -> }, grpcConnection = connection,
             networkRegistrar = RuntimeNetworkRegistrar { RuntimeNetworkRegistration {} },
             keepAliveFactory = RuntimeKeepAliveFactory { _, _ -> KeepAliveController(disabled, disabled, disabled, disabled) },

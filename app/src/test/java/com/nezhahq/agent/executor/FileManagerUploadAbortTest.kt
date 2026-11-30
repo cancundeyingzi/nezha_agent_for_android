@@ -114,6 +114,34 @@ class FileManagerUploadAbortTest {
         assertFalse(output[1].toString(Charsets.UTF_8).contains(secret))
     }
 
+    @Test fun heartbeatsCannotKeepAnAbandonedUploadOrDrainAlive() = runBlocking {
+        for (failCache in listOf(false, true)) {
+            val cache = temporaryFolder.newFolder()
+            val context = object : ContextWrapper(null) {
+                override fun getCacheDir(): File = if (failCache) throw IOException("test") else cache
+            }
+            val manager = FileManager(context, "incomplete", { outgoing -> channelFlow {
+                launch { outgoing.collect {} }
+                send(dataFrame(uploadRequest("/unused", 100)))
+                send(dataFrame(byteArrayOf(1)))
+                while (true) { delay(10); send(dataFrame(byteArrayOf())) }
+            } }, progressTimeoutMillis = 150)
+            withTimeout(3_000) { manager.run() }
+            assertTrue("failCache=$failCache", cache.listFiles().orEmpty().isEmpty())
+        }
+    }
+
+    @Test fun aPeerIgnoringTheLastDownloadFrameCannotOccupyTheFileSlot() = runBlocking {
+        val source = MapDownloadSource(mapOf("tiny" to byteArrayOf(1)))
+        val manager = FileManager(cacheDirContext(), "stalled-output", { outgoing -> channelFlow {
+            launch { outgoing.collect { if (it.data.toByteArray().contentEquals(byteArrayOf(1))) awaitCancellation() } }
+            send(dataFrame(downloadRequest("tiny")))
+            awaitCancellation()
+        } }, downloads = source, progressTimeoutMillis = 150)
+        withTimeout(3_000) { manager.run() }
+        assertEquals(listOf("tiny"), source.openedPaths)
+    }
+
     @Test
     fun `chunks arriving after an aborted upload are not executed as commands`() = runBlocking {
         val source = MapDownloadSource(mapOf("legit" to "hello".toByteArray()))

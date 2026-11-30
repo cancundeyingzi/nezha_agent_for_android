@@ -36,6 +36,28 @@ class PrivilegedHelperLeaseTest {
         assertThrows(HelperFailure::class.java) { lease.stdin.write(42) }
     }
 
+    @Test fun finalReadGrantRechecksTheCapturedBinderAfterDataPipesAreClosed() {
+        val service = PrivilegedHelperAuthorityTest.FakeService()
+        val (authority, _) = authority(service)
+        val lease = start(authority, FakeProcess(), HelperProcessCleanup(1))
+        try {
+            lease.acceptIdentity(hello().copy(uid = 2000, effectiveUid = 2000))
+            lease.retainReadGrant().use { finalGrant ->
+                lease.close()
+                val prior = service.checks.get()
+                finalGrant.requireLive()
+                assertTrue("Terminal send must query the original Binder", service.checks.get() > prior)
+                service.granted = false
+                assertThrows(HelperFailure::class.java) { finalGrant.requireLive() }
+                service.granted = true
+                assertThrows(HelperFailure::class.java) { finalGrant.requireLive() }
+            }
+        } finally {
+            lease.close()
+            waitFor { lease.cleanupComplete }
+        }
+    }
+
     @Test fun partialStreamFailureClosesAlreadyAcquiredPipesWithoutReenteringGetters() {
         val (authority, _) = authority()
         val process = FakeProcess().apply { failGetter = 2 }
@@ -80,12 +102,14 @@ class PrivilegedHelperLeaseTest {
         val (authority, _) = authority(PrivilegedHelperAuthorityTest.FakeService(uid = 0))
         val process = FakeProcess().apply { unknownExit = true }
         val cleanup = HelperProcessCleanup(1)
-        val lease = start(authority, process, cleanup)
-        lease.acceptIdentity(hello())
+        val lease = mutationLease(authority, process, cleanup)
+        val released = AtomicInteger()
+        lease.retainMutationPin(AutoCloseable { released.incrementAndGet() })
         lease.close()
         waitFor { lease.needsProbe }
         assertEquals(1, cleanup.retainedProcesses)
         assertFalse(lease.cleanupComplete)
+        assertEquals(0, released.get())
         var launched = false
         val failure = assertThrows(HelperFailure::class.java) {
             PrivilegedHelperLease.start(authority.acquire(), program(), cleanup) { launched = true; FakeProcess() }
@@ -94,8 +118,48 @@ class PrivilegedHelperLeaseTest {
         assertFalse(launched)
         lease.reconciled()
         waitFor { lease.cleanupComplete }
+        assertEquals(1, released.get())
         assertEquals(0, cleanup.retainedProcesses)
         assertEquals(0, process.destroys)
+    }
+
+    @Test fun proxyExitAloneCannotReleaseAPendingMutationOnEitherBackend() {
+        for (service in listOf(null, PrivilegedHelperAuthorityTest.FakeService(uid = 2000))) {
+            val (authority, _) = authority(service)
+            val process = FakeProcess()
+            val cleanup = HelperProcessCleanup(1)
+            val lease = mutationLease(authority, process, cleanup)
+            val released = AtomicInteger()
+            lease.retainMutationPin(AutoCloseable { released.incrementAndGet() })
+            lease.close()
+            try {
+                waitFor { process.statusReads.get() > 0 }
+                // A second cleanup pass sees the same exited proxy. Only the child proof is missing.
+                cleanup.tryAcquire()?.releaseUnused()
+                waitFor { lease.cleanupComplete || process.statusReads.get() >= 2 }
+                assertEquals(137, process.exit)
+                assertFalse(lease.cleanupComplete)
+                assertEquals(0, released.get())
+                assertTrue(lease.needsProbe)
+            } finally {
+                lease.reconciled()
+                waitFor { lease.cleanupComplete }
+            }
+            assertEquals(1, released.get())
+        }
+    }
+
+    @Test fun authenticatedTerminalAndExitedProxyRetireMutationWithoutAProbe() {
+        val (authority, _) = authority()
+        val cleanup = HelperProcessCleanup(1)
+        val lease = mutationLease(authority, FakeProcess(), cleanup)
+        val released = AtomicInteger()
+        lease.retainMutationPin(AutoCloseable { released.incrementAndGet() })
+        lease.finishMutationProtocol()
+        lease.close()
+        waitFor { lease.cleanupComplete }
+        assertEquals(1, released.get())
+        assertFalse(lease.needsProbe)
     }
 
     @Test fun pendingSuWithoutHelloCannotUseAnEmptyNonceScanAsExitProof() {
@@ -256,6 +320,15 @@ class PrivilegedHelperLeaseTest {
     }
     private fun start(authority: PrivilegedHelperAuthority, process: FakeProcess, cleanup: HelperProcessCleanup) =
         PrivilegedHelperLease.start(authority.acquire(), program(), cleanup) { process }
+
+    private fun mutationLease(authority: PrivilegedHelperAuthority, process: FakeProcess, cleanup: HelperProcessCleanup):
+        PrivilegedHelperLease {
+        val spec = HelperLaunchSpec(ByteArray(32), 1_000, scopedMutation = true)
+        val lease = PrivilegedHelperLease.start(authority.acquire(), program(spec), cleanup) { process }
+        lease.acceptIdentity(hello().copy(version = HelperProtocol.SCOPED_MUTATION_VERSION,
+            uid = lease.expectedUid, effectiveUid = lease.expectedUid))
+        return lease
+    }
 
     private class FakeProcess(private val providedControl: OutputStream? = null) : Process() {
         val getters = IntArray(3)

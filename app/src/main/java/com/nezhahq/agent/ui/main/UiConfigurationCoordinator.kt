@@ -181,6 +181,16 @@ internal class UiConfigurationCoordinator(
         }
     )
 
+    fun saveMcpWorkDirectory(resolveDirectory: () -> String) {
+        var directory = ""
+        persist("保存 MCP 工作目录", "MCP 工作目录保存失败", {
+            runCatching {
+                directory = resolveDirectory()
+                repository.saveMcpWorkDirectory(directory).getOrThrow()
+            }
+        }, { update { it.copy(capabilities = it.capabilities.copy(mcpWorkDirectory = directory)) } })
+    }
+
     fun saveAutoStart(enabled: Boolean, promptResult: Boolean = false, onSuccess: () -> Unit = {}, onFailure: () -> Unit = {}) = persist(
         "保存开机自启动设置", "开机自启动设置保存失败",
         { if (promptResult) repository.saveAutoStartPromptResult(enabled) else repository.saveAutoStart(enabled) },

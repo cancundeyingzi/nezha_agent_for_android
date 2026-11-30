@@ -107,7 +107,12 @@ class RuntimeHttpCancellationRegressionTest {
             }
             assertTrue("Startup timed out: GPU=${gpuStarted.isCompleted}, online=${online.isCompleted}, " +
                 "GeoIP=${geoStarted.isCompleted}, HTTP=${requestArrived.isCompleted}", started == true)
-            assertEquals(0, connection.firstHost.await().gpuCount)
+            val firstHost = connection.firstHost.await()
+            @Suppress("DEPRECATION")
+            val installedVersion = deviceApplication.packageManager.getPackageInfo(deviceApplication.packageName, 0).versionName
+            assertEquals("2.5.0+android.0.11.1", installedVersion)
+            assertEquals(installedVersion, firstHost.version)
+            assertEquals(0, firstHost.gpuCount)
             assertFalse(geoStopped.isCompleted)
             assertEquals(1, connection.connects)
             // The real request is waiting for response headers. The normal request deadline is 15 s.

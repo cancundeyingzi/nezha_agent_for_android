@@ -37,6 +37,10 @@ class McpHelperTransport internal constructor(private val owner: HelperLifecycle
         outputLimit: Int = 0,
         reserveResult: suspend (serializedBytes: Long) -> AutoCloseable
     ): HelperExchangeResult {
+        if (!HelperProtocol.supportsTask(call.type)) return HelperExchangeResult.Failed(
+            McpBusinessError(McpErrorCode.CAPABILITY_UNAVAILABLE, "Selected helper protocol does not support this task"),
+            false, null
+        )
         if (!sessions.tryAcquire()) return HelperExchangeResult.Failed(
             McpBusinessError(McpErrorCode.BUSY, "MCP helper task limit reached"), false, null
         )

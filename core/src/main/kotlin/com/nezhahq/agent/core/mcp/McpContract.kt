@@ -33,6 +33,17 @@ data class FsReadRequest(
     override val family: McpTaskFamily get() = McpTaskFamily.FS_READ
 }
 
+data class FsWriteRequest(
+    val path: String, val content: String?, val encoding: String = "utf8",
+    val mode: String? = null, val ifMatchSha256: String? = null, val createDirs: Boolean = false
+) : McpRequest {
+    override val family get() = McpTaskFamily.FS_WRITE
+}
+
+data class FsDeleteRequest(val path: String, val recursive: Boolean = false) : McpRequest {
+    override val family get() = McpTaskFamily.FS_DELETE
+}
+
 sealed interface McpResult {
     val family: McpTaskFamily
     val error: String?
@@ -88,6 +99,14 @@ data class FsReadResult(
     override val family: McpTaskFamily get() = McpTaskFamily.FS_READ
 }
 
+data class FsWriteResult(val size: Long = 0, val sha256: String = "", override val error: String? = null) : McpResult {
+    override val family get() = McpTaskFamily.FS_WRITE
+}
+
+data class FsDeleteResult(val deletedCount: Int = 0, override val error: String? = null) : McpResult {
+    override val family get() = McpTaskFamily.FS_DELETE
+}
+
 enum class McpErrorCode {
     INVALID_ARGUMENT, PERMISSION_DENIED, BUSY, NOT_FOUND, CAPABILITY_UNAVAILABLE, INTERNAL
 }
@@ -106,7 +125,18 @@ sealed interface McpValidation {
 
 /** Business checks and limit normalization happen after JSON/type/range parsing has succeeded. */
 object McpRequestRules {
+    private val mode = Regex("0?[0-7]{3}")
+    private val digest = Regex("[0-9a-f]{64}")
+
     fun prepare(request: McpRequest): McpValidation = when (request) {
+        is FsWriteRequest -> pathError(request.path) ?: when {
+            request.content == null -> invalid("content required")
+            request.encoding !in setOf("", "utf8", "base64") -> invalid("unknown encoding")
+            request.mode != null && !mode.matches(request.mode) -> invalid("invalid mode")
+            request.ifMatchSha256 != null && !digest.matches(request.ifMatchSha256) -> invalid("invalid if_match_sha256")
+            else -> McpValidation.Valid(request)
+        }
+        is FsDeleteRequest -> pathError(request.path) ?: McpValidation.Valid(request)
         is ExecRequest -> when {
             request.cmd.isBlank() -> invalid("cmd required")
             request.timeoutSeconds !in 0..McpLimits.UINT32_MAX ->

@@ -26,6 +26,9 @@ class ApplicationHelperLauncher internal constructor(
 
     override suspend fun launch(spec: HelperLaunchSpec): HelperProcessLease {
         require(spec.lifetimeMillis in 1..HelperProtocol.MAX_LIFETIME_MILLIS)
+        if (spec.scopedDownload || spec.scopedMutation) throw HelperFailure(McpBusinessError(
+            McpErrorCode.CAPABILITY_UNAVAILABLE, "Scoped transfer requires a selected privileged helper"
+        ))
         return HelperIoPools.launch.run(owner, abandoned = { it.close() }) {
             try {
                 // Every argument and environment value below comes from this app, never Task.data.

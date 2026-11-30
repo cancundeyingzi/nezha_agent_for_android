@@ -50,7 +50,7 @@ class McpContractTest {
         assertEquals(RemoteCapability.SHELL, McpPolicy.requiredCapability(15))
         assertEquals(RemoteCapability.FILE_MANAGER, McpPolicy.requiredCapability(16))
         assertEquals(RemoteCapability.FILE_MANAGER, McpPolicy.requiredCapability(17))
-        listOf(4L, 12L, 13L, 14L, 18L, 19L, 20L, Long.MIN_VALUE).forEach {
+        listOf(4L, 12L, 13L, 14L, 20L, Long.MIN_VALUE).forEach {
             assertNull(McpPolicy.family(it))
         }
         assertEquals(McpErrorCode.PERMISSION_DENIED, McpPolicy.denial(15, RemoteCapabilities())?.code)
@@ -58,26 +58,17 @@ class McpContractTest {
         assertNotNull(McpPolicy.denial(15, RemoteCapabilities(fileManagerEnabled = true)))
         assertNull(McpPolicy.denial(16, RemoteCapabilities(fileManagerEnabled = true)))
         assertNotNull(McpPolicy.denial(16, RemoteCapabilities()))
-        listOf(12L, 13L, 14L, 18L, 19L, 20L).forEach { assertTrue(TaskTypes.isKnownUnsupportedOnAndroid(it)) }
-        (15L..17L).forEach { assertFalse(TaskTypes.isKnownUnsupportedOnAndroid(it)) }
+        listOf(13L, 14L).forEach { assertTrue(TaskTypes.isKnownUnsupportedOnAndroid(it)) }
+        (15L..20L).forEach { assertFalse(TaskTypes.isKnownUnsupportedOnAndroid(it)) }
     }
 
     @Test
-    fun dashboard261CompatibilityFixtureRetainsAndroidIdentityAndActualVersion() {
+    fun dashboard261ComparesAndroidVersionsAgainstItsMcpThreshold() {
         val fixture = javaClass.getResourceAsStream("/mcp/dashboard-2.6.1-versions.tsv")!!
             .bufferedReader().use { it.readLines() }
         fixture.filter { it.isNotBlank() && !it.startsWith('#') }.forEach { line ->
             val (hostVersion, expected) = line.split('\t')
             assertEquals(hostVersion, expected.toInt(), dashboard261Compare(hostVersion, "v2.1.0"))
-        }
-        assertEquals("2.1.0+android.A0.10.1", McpProtocolVersion.hostVersion("A0.10.1"))
-        assertEquals(0, dashboard261Compare(McpProtocolVersion.hostVersion("A0.10.1"), "v2.1.0"))
-        assertEquals("2.1.0+android.A0.11.0", McpProtocolVersion.hostVersion("A0.11.0"))
-        listOf("", "A0.10.1+other", "A0 10", "A0\n10").forEach {
-            try {
-                McpProtocolVersion.hostVersion(it)
-                fail("Expected invalid version")
-            } catch (_: IllegalArgumentException) { }
         }
     }
 

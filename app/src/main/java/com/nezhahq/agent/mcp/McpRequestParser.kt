@@ -5,6 +5,8 @@ import com.google.gson.stream.JsonToken
 import com.nezhahq.agent.core.mcp.ExecRequest
 import com.nezhahq.agent.core.mcp.FsListRequest
 import com.nezhahq.agent.core.mcp.FsReadRequest
+import com.nezhahq.agent.core.mcp.FsWriteRequest
+import com.nezhahq.agent.core.mcp.FsDeleteRequest
 import com.nezhahq.agent.core.mcp.McpLimits
 import com.nezhahq.agent.core.mcp.McpPolicy
 import com.nezhahq.agent.core.mcp.McpRequest
@@ -17,7 +19,8 @@ enum class McpField(val wireName: String) {
     CMD("cmd"), ARGS("args"), CWD("cwd"), ENV("env"), STDIN("stdin"),
     TIMEOUT_SECONDS("timeout_seconds"), MAX_OUTPUT_BYTES("max_output_bytes"),
     PATH("path"), SHOW_HIDDEN("show_hidden"), OFFSET("offset"), LENGTH("length"),
-    ENCODING("encoding")
+    ENCODING("encoding"), CONTENT("content"), MODE("mode"), IF_MATCH("if_match_sha256"),
+    CREATE_DIRS("create_dirs"), RECURSIVE("recursive")
 }
 
 enum class McpParseCategory(val description: String) {
@@ -92,6 +95,14 @@ object McpRequestParser {
                             McpField.OFFSET -> values.offset = integer(reader, known, false)
                             McpField.LENGTH -> values.length = integer(reader, known, false)
                             McpField.ENCODING -> values.encoding = string(reader, known)
+                            McpField.CONTENT -> values.content = string(reader, known)
+                            McpField.MODE -> values.mode = string(reader, known)
+                            McpField.IF_MATCH -> values.ifMatch = string(reader, known)
+                            McpField.CREATE_DIRS, McpField.RECURSIVE -> {
+                                expect(reader, JsonToken.BOOLEAN, known)
+                                if (known == McpField.CREATE_DIRS) values.createDirs = reader.nextBoolean()
+                                else values.recursive = reader.nextBoolean()
+                            }
                         }
                     }
                 }
@@ -118,6 +129,20 @@ object McpRequestParser {
     }
 
     private fun knownField(family: McpTaskFamily, name: String): McpField? = when (family) {
+        McpTaskFamily.FS_WRITE -> when (name) {
+            "path" -> McpField.PATH
+            "content" -> McpField.CONTENT
+            "encoding" -> McpField.ENCODING
+            "mode" -> McpField.MODE
+            "if_match_sha256" -> McpField.IF_MATCH
+            "create_dirs" -> McpField.CREATE_DIRS
+            else -> null
+        }
+        McpTaskFamily.FS_DELETE -> when (name) {
+            "path" -> McpField.PATH
+            "recursive" -> McpField.RECURSIVE
+            else -> null
+        }
         McpTaskFamily.EXEC -> when (name) {
             "cmd" -> McpField.CMD
             "args" -> McpField.ARGS
@@ -186,7 +211,7 @@ object McpRequestParser {
         if (reader.peek() != token) fail(McpParseCategory.INVALID_TYPE, field)
     }
 
-    private fun skipUnknown(reader: JsonReader, depth: Int) {
+    internal fun skipUnknown(reader: JsonReader, depth: Int) {
         when (reader.peek()) {
             JsonToken.BEGIN_ARRAY -> {
                 checkDepth(depth)
@@ -217,7 +242,7 @@ object McpRequestParser {
      * unknown values can then be skipped, while every known field rejects null explicitly. Raw
      * UTF-8 accounting above always uses [data], never this shorter adapter input.
      */
-    private fun checkedReaderInput(data: String): String {
+    internal fun checkedReaderInput(data: String): String {
         var quoted = false
         var index = 0
         var adapted: StringBuilder? = null
@@ -310,11 +335,18 @@ object McpRequestParser {
         var offset = 0L
         var length = McpLimits.MAX_FS_READ_BYTES
         var encoding = "utf8"
+        var content: String? = null
+        var mode: String? = null
+        var ifMatch: String? = null
+        var createDirs = false
+        var recursive = false
 
         fun request(family: McpTaskFamily): McpRequest = when (family) {
             McpTaskFamily.EXEC -> ExecRequest(cmd, args, cwd, env, stdin, timeout, output)
             McpTaskFamily.FS_LIST -> FsListRequest(path, showHidden)
             McpTaskFamily.FS_READ -> FsReadRequest(path, offset, length, encoding)
+            McpTaskFamily.FS_WRITE -> FsWriteRequest(path, content, encoding, mode, ifMatch, createDirs)
+            McpTaskFamily.FS_DELETE -> FsDeleteRequest(path, recursive)
         }
     }
 }

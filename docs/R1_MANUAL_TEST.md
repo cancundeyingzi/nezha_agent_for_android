@@ -1,6 +1,6 @@
 # R1 Android15/17 SukiSU 手动验收
 
-本文面向用户提供的 Android15 / Android17、SukiSU 设备。候选版本为 `A0.11.0-r1 / 386`，使用 `r1test` 构建，包名 `com.nezhahq.agent.r1test`，显示名“哪吒探针 R1测试”。这是可并存的测试包；本文是手测步骤，不表示下列真机验收已经完成。
+本文面向用户提供的 Android15 / Android17、SukiSU 设备。候选版本为 `2.5.0+android.0.11.1`（R1 的 `versionCode 387`），使用 `r1test` 构建，包名 `com.nezhahq.agent.r1test`，显示名“哪吒探针 R1测试”。这是可并存的测试包；本文是手测步骤，不表示下列真机验收已经完成。
 
 ## 测试安装与连接
 
@@ -65,7 +65,7 @@
 
 - 在可读到 GPU 的 SukiSU 模式确认型号及使用率正常；无法获取样本时允许省略，不能把缺失当作真实 0%。
 - 当前没有可靠的独立显存来源，`memory_total=0` 表示未知；不能把系统 RAM 当显存验收。
-- APK/界面版本是 `A0.11.0-r1`。面板 Host.version 为 `2.1.0+android.A0.11.0-r1`，用于最新版面板的 MCP 入口校验，仅承诺 Task15–17。本轮 Task12–14、18–20 仍明确 unsupported。
+- 核对 APK 显示版本和面板上真实节点的 `Host.version`，两者均应为 `2.5.0+android.0.11.1`。R2 工作目录和权限的单独验收见 [R2 实测步骤](R2_WORKSPACE.md)。
 
 若多次失败后持续 BUSY，先确认 SukiSU 的待决授权已处理、旧命令确实结束。未知原生退出必须继续保有资源票；必要时真正终止并重开测试 App 进程。仅停启探针服务不会重建进程级的未知维护槽。
 

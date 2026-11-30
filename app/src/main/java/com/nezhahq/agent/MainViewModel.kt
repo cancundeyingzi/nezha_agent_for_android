@@ -17,6 +17,7 @@ import com.nezhahq.agent.ui.main.MainUiState
 import com.nezhahq.agent.ui.main.RunControlController
 import com.nezhahq.agent.ui.main.SimulatorController
 import com.nezhahq.agent.ui.main.UiConfigurationCoordinator
+import com.nezhahq.agent.util.privateMcpWorkspace
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.stateIn
 /** Assembles feature controllers, projects immutable state, and forwards explicit UI events. */
 class MainViewModel(application: Application, repository: ConfigRepository) : ViewModel() {
     private val container = application.appContainer
+    private val prepareMcpWorkspace = { privateMcpWorkspace(application, create = true).absolutePath }
     private val uiEvents = UiEvents()
     val events = uiEvents.flow
     private val platform = AndroidMainPlatform(application, uiEvents)
@@ -65,9 +67,9 @@ class MainViewModel(application: Application, repository: ConfigRepository) : Vi
     fun setKeepAliveAudio(enabled: Boolean) = run.keepAliveAudioChanged(enabled)
     fun setFloatWindow(enabled: Boolean) = run.floatWindowChanged(enabled)
     fun setVpnTraffic(enabled: Boolean) = run.vpnTrafficChanged(enabled)
-    fun toggleRemoteCommand(enabled: Boolean) = run.capabilityChanged(RemoteCapability.SHELL, enabled)
-    fun toggleRemoteFileManager(enabled: Boolean) = run.capabilityChanged(RemoteCapability.FILE_MANAGER, enabled)
-    fun toggleRemoteNat(enabled: Boolean) = run.capabilityChanged(RemoteCapability.NAT, enabled)
+    fun setRemoteCapability(capability: RemoteCapability, enabled: Boolean) = run.capabilityChanged(capability, enabled)
+    fun saveMcpWorkDirectory(directory: String) = configuration.saveMcpWorkDirectory { directory }
+    fun usePrivateMcpDirectory() = configuration.saveMcpWorkDirectory(prepareMcpWorkspace)
 
     fun onSimulatorServerChanged(value: String) = simulator.serverChanged(value)
     fun onSimulatorPortChanged(value: String) = simulator.portChanged(value)

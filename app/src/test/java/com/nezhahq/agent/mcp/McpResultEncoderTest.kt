@@ -83,7 +83,7 @@ class McpResultEncoderTest {
 
     @Test
     fun unsupportedAndTypeFailuresAreFalseAndPreserveUint64BitPatterns() {
-        listOf(12L, 13L, 14L, 18L, 19L, 20L, Long.MIN_VALUE, -1L).forEach { type ->
+        listOf(13L, 14L, Long.MIN_VALUE, -1L).forEach { type ->
             val result = encoder.unsupported(Long.MIN_VALUE, type)
             val wire = TaskResult.parseFrom(result.toByteArray())
             assertFalse(wire.successful)

@@ -5,6 +5,8 @@ import android.system.Os
 import android.system.OsConstants
 import android.os.Build
 import androidx.annotation.RequiresApi
+import com.nezhahq.agent.mcp.workspace.WorkspaceFailure
+import com.nezhahq.agent.mcp.workspace.WorkspaceFileCoordinator
 import com.nezhahq.agent.util.executeIsolatedShellCommand
 import com.nezhahq.agent.util.ShellSession
 import com.nezhahq.agent.util.shellEscape
@@ -31,14 +33,22 @@ internal class UploadTargetWriter(
             return@withContext null
         } catch (cancellation: CancellationException) {
             throw cancellation
+        } catch (failure: WorkspaceFailure) {
+            if (failure.message !in setOf("permission_denied", "not_found", "io_error") || !shell.isAuthorized()) {
+                return@withContext failure.message
+            }
         } catch (_: Exception) {
             if (!shell.isAuthorized()) return@withContext "普通写入失败且未授权高权限写入"
         }
         val result = try {
-            shell.run(privilegedSaveScript(targetPath, source.length(), shell.atomicCommitCommand(),
-                shell.canonicalTargetCommand()), 120_000L, input = source)
+            WorkspaceFileCoordinator.reservePrivilegedLegacy().use {
+                shell.run(privilegedSaveScript(targetPath, source.length(), shell.atomicCommitCommand(),
+                    shell.canonicalTargetCommand()), 120_000L, input = source)
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
+        } catch (failure: WorkspaceFailure) {
+            return@withContext failure.message
         } catch (_: Exception) {
             return@withContext "高权限保存失败"
         }
@@ -68,6 +78,7 @@ internal fun privilegedSaveScript(targetPath: String, expectedBytes: Long, commi
         target=${'$'}($canonicalCommand && printf '.') || exit 74
         target=${'$'}{target%.}
         [ -n "${'$'}target" ] || exit 74
+        case "${'$'}target" in */.[nN][eE][zZ][hH][aA]-[mM][cC][pP]-[sS][tT][aA][gG][eE]-*) exit 74 ;; esac
         if [ -e "${'$'}target" ] && [ ! -f "${'$'}target" ]; then exit 74; fi
         stage="${'$'}(dirname "${'$'}target")/$stagingName"
         (set -C; : > "${'$'}stage") || exit 72
@@ -132,15 +143,19 @@ internal suspend fun replaceFile(
     val directory = target.parentFile ?: throw IOException("Upload target has no directory")
     directory.mkdirs()
     if (target.isDirectory) throw IOException("Upload target is a directory")
-    val staging = File.createTempFile(".nezha-upload-", ".tmp", directory)
-    try {
-        copy(source, staging)
-        if (staging.length() != source.length()) throw IOException("Staged upload is incomplete")
-        preserveAttributes(target, staging)
-        currentCoroutineContext().ensureActive()
-        if (!rename(staging, target)) throw IOException("Staged upload could not replace its target")
-    } finally {
-        staging.delete()
+    WorkspaceFileCoordinator.reserveLegacy(target).use {
+        WorkspaceFileCoordinator.reserveLegacySpace(directory, source.length()).use {
+            val staging = File.createTempFile(".nezha-upload-", ".tmp", directory)
+            try {
+                copy(source, staging)
+                if (staging.length() != source.length()) throw IOException("Staged upload is incomplete")
+                preserveAttributes(target, staging)
+                currentCoroutineContext().ensureActive()
+                if (!rename(staging, target)) throw IOException("Staged upload could not replace its target")
+            } finally {
+                staging.delete()
+            }
+        }
     }
 }
 

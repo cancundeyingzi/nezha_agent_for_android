@@ -213,7 +213,7 @@ class McpRequestParserTest {
         val issue = invalid(15, raw)
         assertEquals("env: invalid field type", issue.safeDescription)
         assertFalse(issue.safeDescription.contains("private"))
-        listOf(4L, 12L, 13L, 14L, 18L, 19L, 20L, Long.MIN_VALUE).forEach {
+        listOf(4L, 12L, 13L, 14L, 20L, Long.MIN_VALUE).forEach {
             assertSame(McpParseResult.Unsupported, McpRequestParser.parse(it, "not JSON"))
         }
     }

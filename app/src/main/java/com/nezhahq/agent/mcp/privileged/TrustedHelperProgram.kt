@@ -16,13 +16,18 @@ internal class TrustedHelperProgram(
     val helperName = "nezha-mcp-$nonce"
     val proxyName = "nezha-mcp-proxy-$nonce"
     private val bootstrap = environment.entries.joinToString(" ") { "${it.key}=${quote(it.value)}" }
+    private val mode = when {
+        spec.scopedDownload -> " ${HelperProtocol.SCOPED_READ_ARGUMENT}"
+        spec.scopedMutation -> " ${HelperProtocol.SCOPED_MUTATION_ARGUMENT}"
+        else -> ""
+    }
 
     // A remote server may destroy its Process when the application Binder dies. It must own this
     // proxy, never HelperMain itself. mksh replaces a background job's fd0 before applying its
     // redirections, so <&0 would copy /dev/null. Save input first, then close fd3 in both owners.
     val script = "exec 3<&0\n/system/bin/env -i $bootstrap /system/bin/app_process /system/bin " +
         "${quote("--nice-name=$helperName")} ${ApplicationHelperLauncher.HELPER_MAIN} " +
-        "${quote(nonce)} $DIRECTORY $TEMPORARY ${spec.lifetimeMillis} <&3 3<&- &\n" +
+        "${quote(nonce)} $DIRECTORY $TEMPORARY ${spec.lifetimeMillis}$mode <&3 3<&- &\n" +
         "child=\$!\nexec 3<&-\nwait \"\$child\""
     val argv = arrayOf("/system/bin/sh", "-c", script, proxyName)
     val suCommand = argv.joinToString(" ", transform = ::quote)

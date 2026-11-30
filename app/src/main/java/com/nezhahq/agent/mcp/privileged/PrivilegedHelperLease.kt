@@ -9,6 +9,7 @@ import com.nezhahq.agent.mcp.transport.HelperProcessCleanup
 import com.nezhahq.agent.mcp.transport.HelperProcessLease
 import com.nezhahq.agent.mcp.transport.HelperProcessResources
 import com.nezhahq.agent.mcp.transport.HelperProtocol
+import com.nezhahq.agent.mcp.transport.HelperReadGrant
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -27,6 +28,8 @@ internal class PrivilegedHelperLease private constructor(
     private var control: OutputStream? = null
     private var diagnostic: InputStream? = null
     private var registration: AutoCloseable? = null
+    private var mutationPin: AutoCloseable? = null
+    private var mutationTerminal = false
     private var launchFinished = false
     private var nativeAttempted = false
     private var closed = false
@@ -80,6 +83,27 @@ internal class PrivilegedHelperLease private constructor(
     }
 
     override fun beforeRequest() = permit.requireLive()
+    override fun retainMutationPin(pin: AutoCloseable) = synchronized(lock) {
+        if (closed || mutationPin != null || !program.spec.scopedMutation || acceptedIdentity?.verified(
+                program.spec.nonce, expectedUid, HelperProtocol.SCOPED_MUTATION_VERSION) != true) throw unavailable()
+        mutationPin = pin
+    }
+    override fun finishMutationProtocol() {
+        synchronized(lock) {
+            if (mutationPin == null) return
+            mutationTerminal = true
+        }
+        if (cleanupScheduled.get()) ticket.retryRetained()
+    }
+    override fun requireReadGrant() = permit.requireFast()
+    override fun observeReadRevocation(listener: () -> Unit) = permit.register(listener)
+    override fun retainReadGrant(): HelperReadGrant {
+        val captured = permit.fork()
+        return object : HelperReadGrant {
+            override fun requireLive() = captured.requireLive()
+            override fun close() = captured.close()
+        }
+    }
 
     override fun close() {
         val finished = synchronized(lock) {
@@ -126,10 +150,19 @@ internal class PrivilegedHelperLease private constructor(
                     Thread.sleep(10)
                 } while (System.nanoTime() < until)
             }
-            val exitProven = knownExited || proofCoversBundle()
-            val complete = controlClosed && outputClosed && diagnosticClosed && exitProven
-            needsProbe = !exitProven && canProbe
-            if (complete) PrivilegedHelperReconciler.release(this)
+            // The owned Process is a proxy (or the local su client). Its exit alone cannot retire
+            // a pending ALLOW in the independently running helper's control pipe.
+            val mutationsFinished = synchronized(lock) { mutationPin == null || mutationTerminal || groupReconciled }
+            val retired = (knownExited || proofCoversBundle()) && mutationsFinished
+            val complete = controlClosed && outputClosed && diagnosticClosed && retired
+            needsProbe = !retired && canProbe
+            if (complete) {
+                // No writer can still publish the stage. Its local journal handles cleanup failures.
+                val pin = synchronized(lock) { mutationPin.also { mutationPin = null } }
+                try { pin?.close() } catch (_: Exception) {
+                    // The local journal retains an unresolved stage and the pin releases its descriptors.
+                } finally { PrivilegedHelperReconciler.release(this) }
+            }
             complete
         }
     }

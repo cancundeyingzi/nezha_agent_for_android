@@ -2,6 +2,8 @@ package com.nezhahq.agent.util
 
 import androidx.datastore.core.Serializer
 import com.nezhahq.agent.core.config.StorageStatus
+import com.nezhahq.agent.core.model.RemoteCapabilities
+import com.nezhahq.agent.core.model.RemoteCapability
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -60,6 +62,33 @@ class ConfigurationStorageCoordinatorTest {
         assertFalse(values.boolean("root_mode"))
         assertEquals(1, f.legacy.encryptedReads)
         assertTrue(f.legacy.encryptedFile.exists())
+    }
+
+    @Test fun upgradePreservesExistingAuthorityAndOnlyRestoresLocallyPersistedNewGrants() {
+        val directory = "/storage/emulated/0/Download/work"
+        val added = mapOf(
+            RemoteCapability.MCP_WRITE.storageKey to true,
+            RemoteCapability.MCP_DELETE.storageKey to true,
+            RemoteCapability.MCP_RECURSIVE_DELETE.storageKey to true,
+            RemoteCapability.CONFIG_QUERY.storageKey to true,
+            MCP_WORK_DIRECTORY_KEY to directory
+        )
+        val oldGrants = RemoteCapabilities(shellEnabled = true, fileManagerEnabled = true, natEnabled = true)
+        fixture(plain = CONNECTION + added, encrypted = mapOf(
+            "enable_remote_command" to true, "enable_remote_file_manager" to true, "enable_remote_nat" to true
+        )).use { f ->
+            assertEquals(StorageStatus.READY, f.coordinator.initialize())
+            val migrated = f.backend.verify().values
+            assertEquals(CONNECTION["uuid"], migrated.string("uuid"))
+            assertEquals(oldGrants, migrated.remoteCapabilities())
+            assertTrue(f.coordinator.write { it.changed(added) })
+            f.reopen()
+            assertEquals(StorageStatus.READY, f.coordinator.initialize())
+            assertEquals(oldGrants.copy(mcpWriteEnabled = true, mcpDeleteEnabled = true, mcpRecursiveDeleteEnabled = true,
+                configQueryEnabled = true, mcpWorkDirectory = directory), f.backend.verify().values.remoteCapabilities())
+            assertTrue(f.coordinator.reset())
+            assertEquals(RemoteCapabilities(), f.backend.verify().values.remoteCapabilities())
+        }
     }
 
     @Test fun previousMigrationMarkerPreventsStaleLegacyFromRevivingDeletedValues() = fixture(

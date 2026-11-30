@@ -1,12 +1,12 @@
 # R1 MCP 公共协议与限额
 
-本文件记录 DEV03 提供的 DTO、解析器、编码器与准入规则。后续 DEV08a 已将 15–17 接入 Runtime 并从 unsupported 清单删除；当前会话、授权、预算和版本上报行为见 [R1_RUNTIME.md](R1_RUNTIME.md)。下文的集成要求保留为协议约束。
+本文件记录 DEV03 提供的 DTO、解析器、编码器与准入规则。后续 DEV08a 已将 15–17 接入 Runtime 并从 unsupported 清单删除；当前会话、授权、预算和版本上报行为见 [R1_RUNTIME.md](R1_RUNTIME.md)。以下清单记录 R1 的范围。Task 12 和 Task 18–20 的现行约定见 [R2 能力与实测步骤](R2_WORKSPACE.md)。
 
 固定参考为 Go Agent `c2b65ab6fa8926f3c7ed4ef3a0065fe003410237` 的 [model/task.go](https://github.com/nezhahq/agent/blob/c2b65ab6fa8926f3c7ed4ef3a0065fe003410237/model/task.go)、[mcp_exec.go](https://github.com/nezhahq/agent/blob/c2b65ab6fa8926f3c7ed4ef3a0065fe003410237/cmd/agent/mcp_exec.go)、[mcp_handlers.go](https://github.com/nezhahq/agent/blob/c2b65ab6fa8926f3c7ed4ef3a0065fe003410237/cmd/agent/mcp_handlers.go)，以及 Dashboard [v2.6.1/mcp_capability.go](https://github.com/nezhahq/nezha/blob/v2.6.1/controller/mcp_capability.go)。后续上游变更不自动改变本契约。
 
 ## 模块与公共入口
 
-- `core.mcp`：纯 Kotlin/JDK 的 DTO、业务检查、权限映射、版本格式化、非阻塞配额与幂等 lease；不依赖 Android、Gson、gRPC、OkHttp 或协程。
+- `core.mcp`：纯 Kotlin/JDK 的 DTO、业务检查、权限映射、非阻塞配额与幂等 lease；不依赖 Android、Gson、gRPC、OkHttp 或协程。
 - `app.mcp.McpRequestParser.parse(taskType: Long, data: String): McpParseResult`：只解析 Task15/16/17，返回原始、类型及数值范围已经验证的 DTO 和请求 UTF-8 字节数。随后必须调用 `McpRequestRules.prepare(request)`，获取规范化后的 DTO 或业务错误。
 - `app.mcp.McpResultEncoder.encode(id: Long, type: Long, result: McpResult): TaskResult`：显式编码三族结果并限制最终 Protobuf 大小。
 - `McpResultEncoder.businessError(...)`、`parseFailure(...)`、`unsupported(...)`：分别构造业务失败、解析失败和未支持任务结果。
@@ -95,9 +95,9 @@ Gson 2.10.1 `isLenient=false` 仍可能接受引号内未转义控制字符、�
 3. 只有实际处理器安装后，从 `TaskTypes.isKnownUnsupportedOnAndroid` 清单删除 15–17，并调整直接旧执行器相关断言；12–14、18–20 继续 unsupported。
 4. 每任务 `app_process` helper 复用 DTO 与严格协议；执行 UID、nonce、控制 EOF、独立 session/process group、期限和 kill/回收由后续管道负责，不新增 Service 或配置。结果编码前限制原始输出、目录条目保留量和执行时间，不能只靠最终编码器限幅。
 5. API23–25 FsList 返回明确能力错误；API26+ 才接入已打开目录 fd 锚定的流式枚举。FsRead 在实际执行 UID 下完成 nofollow、非阻塞打开和普通文件 fd 校验。
-6. 处理器全部安装后，在 AgentRuntime 传入实际应用版本的边界调用 `McpProtocolVersion.hostVersion(实际 APK 版本)`，仅使 Host.version 上报 `2.1.0+android.A0.10.1` 形状；APK versionName/versionCode、UI 及模拟节点的原版本表达不变，Android platform 身份保留。本工作包不改 Runtime 或采集器。
+6. AgentRuntime 使用已安装 APK 的 `versionName` 填写真实节点的 `Host.version`。
 
-Dashboard v2.6.1 的 `compareSemver/semverParts` 去掉可选 v 前缀及 `-/+` 后缀，只比较前三段数字，因此 A0.10.1 低于门槛，`2.1.0+android.A0.10.1` 等于 v2.1.0。这里的 2.1.0 是协议入口兼容标识，**不表示 Android 变成 Go Agent，也不承诺 18–20 的全部 MCP 能力**。本轮只实现 15–17；未实现任务必须快速给出 unsupported。
+Dashboard v2.6.1 的 `compareSemver/semverParts` 去掉可选的 `v` 前缀和 `-`、`+` 后缀，比较前三段数字。因此 `2.5.0+android.0.11.1` 按 `2.5.0` 判断，高于 MCP 入口门槛 `2.1.0`。Android 端支持 Task15–17，未实现的任务返回 unsupported。
 
 ## 固定测试与验证范围
 

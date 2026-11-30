@@ -1,6 +1,6 @@
 # R1 MCP 运行时
 
-Runtime 现已安装 Task15 Exec、Task16 FsList、Task17 FsRead。Task12–14、18–20 继续返回 `successful=false` 的明确 unsupported。旧 Task4、Task8/9/11 的执行和会话协议继续沿用原入口。
+Runtime 支持既有 Task 15–17。R2 新增 Task 12 只读配置查询和 Task 18–20 工作目录文件操作，能力取决于本地授权、执行身份和文件系统。Task 13、14 继续拒绝。见 [R2 能力与实测步骤](R2_WORKSPACE.md)。
 
 ## 组件与作用域
 
@@ -104,7 +104,7 @@ MCP Launcher 按 Runtime 的 `config.rootMode` 选择一次。普通模式不发
 
 UI 模拟器由 `AppContainer` 中独立的 `SimulatorSessionStore` 管理。`requestStop(id)` 同步关准入并请求异步清理，`stopAndAwaitTermination(id)` 才等待会话 Job 和全部已登记原生连接；失败时保留相同对象与 STOPPING 槽。ViewModel 销毁只请求清理，槽的释放不依赖旧 UI scope 存活，也不使用 Service 的 gate。
 
-仅上报真实节点 `Host.version` 的边界使用 `2.1.0+android.<实际 App 版本>`，用于 Dashboard v2.6.1 的 MCP 入口判断。APK 版本、界面版本和模拟节点不随之改变；这个标识只承诺上述 15–17，不能代表 Go Agent 的完整能力。
+真实节点直接将已安装 APK 的 `versionName` 写入 `Host.version`。当前值为 `2.5.0+android.0.11.1`，其中 `2.5.0` 对应上游版本，`0.11.1` 对应 Android 客户端版本。模拟节点使用各自生成的版本号。
 
 ## 验证边界
 

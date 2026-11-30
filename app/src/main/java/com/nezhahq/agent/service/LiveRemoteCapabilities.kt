@@ -8,16 +8,31 @@ import com.nezhahq.agent.core.model.RemoteCapability
 internal class LiveRemoteCapabilities(private val repository: ConfigRepository) : ConfigRepository by repository {
     private val lock = Any()
     private val listeners = mutableSetOf<(RemoteCapabilities) -> Unit>()
+    private val workspaceEpochs = mutableMapOf<RemoteCapability, Long>()
+    fun workspaceEpoch(capability: RemoteCapability): Long = synchronized(lock) { workspaceEpochs[capability] ?: 0 }
     @Volatile var current: RemoteCapabilities? = null
         private set
 
     override fun saveRemoteCapability(capability: RemoteCapability, enabled: Boolean): Result<Unit> =
-        synchronized(lock) {
-            val previous = runCatching { repository.loadRemoteCapabilities() }.getOrElse { return Result.failure(it) }
-            repository.saveRemoteCapability(capability, enabled).onSuccess {
-                publish(previous.withCapability(capability, enabled))
-            }
+        saveAndPublish { repository.saveRemoteCapability(capability, enabled) }
+
+    override fun saveMcpWorkDirectory(directory: String): Result<Unit> =
+        saveAndPublish { repository.saveMcpWorkDirectory(directory) }
+
+    private fun saveAndPublish(save: () -> Result<Unit>): Result<Unit> = synchronized(lock) {
+        save().mapCatching {
+            // Read the verified, memory-only snapshot while this save still owns publication.
+            publish(repository.loadRemoteCapabilities())
         }
+    }
+
+    /** The final local commit must be short and must not acquire a session lock held by its caller. */
+    fun claim(fallback: RemoteCapabilities, validate: (RemoteCapabilities) -> Unit, action: () -> Unit) {
+        synchronized(lock) {
+            validate(current ?: fallback)
+            action()
+        }
+    }
 
     override fun resetStorage(): Boolean = synchronized(lock) {
         repository.resetStorage().also { if (it) publish(RemoteCapabilities()) }
@@ -31,6 +46,12 @@ internal class LiveRemoteCapabilities(private val repository: ConfigRepository) 
 
     private fun publish(updated: RemoteCapabilities) {
         if (current == updated) return
+        for (capability in listOf(RemoteCapability.FILE_MANAGER, RemoteCapability.MCP_WRITE,
+                                  RemoteCapability.MCP_DELETE, RemoteCapability.MCP_RECURSIVE_DELETE)) {
+            if (current?.mcpWorkDirectory != updated.mcpWorkDirectory || !updated.isEnabled(capability)) {
+                workspaceEpochs[capability] = (workspaceEpochs[capability] ?: 0) + 1
+            }
+        }
         current = updated
         listeners.forEach { it(updated) }
     }

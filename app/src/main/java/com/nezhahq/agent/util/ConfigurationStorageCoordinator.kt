@@ -174,7 +174,7 @@ internal class ConfigurationStorageCoordinator(
         }
         val document = StoredConfiguration(
             initialized = true,
-            values = values,
+            values = values.withoutNewRemoteGrants(),
             // Retain encrypted legacy evidence, including when the old migration marker means
             // we deliberately did not open it. Only an explicit reset removes both old formats.
             cleanup = ConfigurationCleanup.PLAINTEXT,

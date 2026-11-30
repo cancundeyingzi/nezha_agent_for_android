@@ -31,7 +31,8 @@ class FileManager internal constructor(
     private val openIoStream: (Flow<Nezha.IOStreamData>) -> Flow<Nezha.IOStreamData>,
     private val shell: PrivilegedFileShell = RootFileShell(context),
     private val downloads: DownloadFileSource = ShellDownloadSource(shell),
-    private val uploads: UploadTargetWriter = UploadTargetWriter(shell)
+    private val uploads: UploadTargetWriter = UploadTargetWriter(shell),
+    private val progressTimeoutMillis: Long = 30_000L
 ) {
     constructor(
         context: Context,
@@ -68,7 +69,9 @@ class FileManager internal constructor(
         const val UPLOAD_MIN_REQUEST_BYTES = UPLOAD_PATH_OFFSET
     }
 
-    private val outputChannel = Channel<Nezha.IOStreamData>(OUTPUT_BUFFER_CAPACITY)
+    private data class Outgoing(val data: Nezha.IOStreamData, val delivered: CompletableDeferred<Unit>? = null)
+    private val outputChannel = Channel<Outgoing>(OUTPUT_BUFFER_CAPACITY)
+    @Volatile private var lastProgress: Long? = null
     private val closed = AtomicBoolean(false)
     private val ending = CompletableDeferred<Unit>()
     private var framed = false
@@ -91,10 +94,21 @@ class FileManager internal constructor(
                 val headerMsg = Nezha.IOStreamData.newBuilder()
                     .setData(ByteString.copyFrom(header))
                     .build()
-                outputChannel.send(headerMsg)
+                outputChannel.send(Outgoing(headerMsg))
                 Logger.i("FileManager: 已发送会话握手帧")
 
                 launch { keepAliveLoop() }
+                launch(Dispatchers.Default) {
+                    while (isActive) {
+                        delay((progressTimeoutMillis / 4).coerceAtLeast(1))
+                        val last = lastProgress ?: continue
+                        if ((System.nanoTime() - last) / 1_000_000 >= progressTimeoutMillis && lastProgress == last) {
+                            Logger.i("FileManager: 文件传输无进展，会话已结束")
+                            this@session.cancel("File transfer progress deadline")
+                            return@launch
+                        }
+                    }
+                }
                 launch {
                     ending.await()
                     delay(FINAL_FRAME_GRACE_MS)
@@ -110,6 +124,7 @@ class FileManager internal constructor(
                             return@collect
                         }
                         is SessionState.DrainingUpload -> {
+                            lastProgress = System.nanoTime()
                             rejectUpload(state.remaining - payload.size(), state.error)
                             return@collect
                         }
@@ -137,7 +152,9 @@ class FileManager internal constructor(
                         0x01 -> {
                             val filePath = String(bytes, 1, bytes.size - 1, Charsets.UTF_8)
                             Logger.i("FileManager: 收到下载请求")
-                            withContext(Dispatchers.IO) { download(filePath) }
+                            lastProgress = System.nanoTime()
+                            try { withContext(Dispatchers.IO) { download(filePath) } }
+                            finally { lastProgress = null }
                         }
                         0x02 -> {
                             if (bytes.size < UPLOAD_MIN_REQUEST_BYTES) {
@@ -161,6 +178,7 @@ class FileManager internal constructor(
                                 finishWithError(ERROR_IDENTIFIER + (e.message ?: "上传请求无效").toByteArray())
                                 return@collect
                             }
+                            lastProgress = System.nanoTime()
                             val session = try {
                                 beginUpload(targetPath, fileSize)
                             } catch (e: CancellationException) {
@@ -283,7 +301,7 @@ class FileManager internal constructor(
                     // 面板 Worker 收到零长度头就交付空文件。
                     if (declaredSize == 0L) verifyDownloadEnd(inputStream)
                     headerSent = true
-                    sendData(sizeFrame(FILE_DATA_IDENTIFIER, declaredSize))
+                    sendData(sizeFrame(FILE_DATA_IDENTIFIER, declaredSize), awaitDelivery = false)
                     sendDownloadContent(inputStream, declaredSize)
                     Logger.i("FileManager: 文件下载完成")
                 } finally {
@@ -329,13 +347,14 @@ class FileManager internal constructor(
                 val read = input.read(buffer, prefix + filled, count - filled)
                 if (read <= 0) throw IOException("文件内容少于声明长度")
                 filled += read
+                lastProgress = System.nanoTime()
             }
             remaining -= count
             if (remaining == 0L) {
                 // 旧面板收满字节就标记成功，必须先确认 EOF 和高权限子进程的退出状态。
                 verifyDownloadEnd(input)
             }
-            sendData(buffer, prefix + count)
+            sendData(buffer, prefix + count, awaitDelivery = !framed && remaining == 0L)
         }
         if (framed) sendData(sizeFrame(DOWNLOAD_END_IDENTIFIER, declaredSize))
     }
@@ -353,7 +372,7 @@ class FileManager internal constructor(
             return
         }
         when (result) {
-            UploadWriteResult.AwaitingMore -> Unit
+            UploadWriteResult.AwaitingMore -> lastProgress = System.nanoTime()
             UploadWriteResult.Complete -> completeUpload(session)
             is UploadWriteResult.Rejected -> rejectUpload(remaining, result.message)
         }
@@ -369,12 +388,15 @@ class FileManager internal constructor(
         if (remaining == 0L) {
             sessionState = SessionState.Idle
             sendError(error)
+            lastProgress = null
         } else {
             sessionState = SessionState.DrainingUpload(remaining, error)
         }
     }
 
     private suspend fun completeUpload(session: UploadSession) {
+        // The peer has delivered the whole body. Saving has a separate cancellation/IO owner.
+        lastProgress = null
         val failure = try {
             withContext(Dispatchers.IO) { session.close() }
             uploads.save(session.cacheFile, session.targetPath)
@@ -387,7 +409,10 @@ class FileManager internal constructor(
             sessionState = SessionState.Idle
             session.abort()
         }
-        if (failure == null) sendData(COMPLETE_IDENTIFIER) else sendError("文件保存失败（$failure）")
+        lastProgress = System.nanoTime()
+        try {
+            if (failure == null) sendData(COMPLETE_IDENTIFIER) else sendError("文件保存失败（$failure）")
+        } finally { lastProgress = null }
     }
 
     /** 本会话后续所有入站帧只排空，重新打开文件管理器后才能接收新指令；进行中的上传一并丢弃。 */
@@ -446,7 +471,10 @@ class FileManager internal constructor(
     }
 
     private fun outputFlow(): Flow<Nezha.IOStreamData> = flow {
-        for (data in outputChannel) { emit(data) }
+        for (outgoing in outputChannel) {
+            emit(outgoing.data)
+            outgoing.delivered?.complete(Unit)
+        }
     }
 
     private suspend fun keepAliveLoop() {
@@ -454,25 +482,31 @@ class FileManager internal constructor(
             while (!closed.get()) {
                 delay(30_000)
                 if (closed.get()) break
-                outputChannel.send(
+                outputChannel.send(Outgoing(
                     Nezha.IOStreamData.newBuilder()
                         .setData(ByteString.EMPTY)
                         .build()
-                )
+                ))
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {}
     }
 
-    private suspend fun sendData(data: ByteArray, size: Int = data.size) {
+    private suspend fun sendData(data: ByteArray, size: Int = data.size, awaitDelivery: Boolean = true) {
         if (closed.get()) return
         try {
-            outputChannel.send(
+            // A bounded queue alone cannot detect a non-reading peer when the last frame fits.
+            val delivery = if (awaitDelivery && lastProgress != null) CompletableDeferred<Unit>() else null
+            outputChannel.send(Outgoing(
                 Nezha.IOStreamData.newBuilder()
                     .setData(ByteString.copyFrom(data, 0, size))
-                    .build()
-            )
+                    .build(), delivery
+            ))
+            if (delivery != null) {
+                delivery.await()
+                lastProgress = System.nanoTime()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {}

@@ -97,6 +97,83 @@
 }
 
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.ApplicationHelperLauncher { public *; }
+# Wire types used directly by the optimized helper and scoped shell-UID device regressions.
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol {
+    public static ** INSTANCE;
+    public byte[] nonce();
+    public java.lang.String nonceArgument(byte[]);
+    public ** decodeHello(byte[]);
+    public byte[] encodeRequest(...);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Reader {
+    public <init>(java.io.InputStream);
+    public ** header(java.util.Set);
+    public byte[] payload(...);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Writer {
+    public <init>(java.io.OutputStream);
+    public void frame(...);
+}
+-keep,allowobfuscation enum com.nezhahq.agent.mcp.transport.HelperProtocol$Kind { public static ** *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Request { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Header { public ** getKind(); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Hello {
+    public boolean verified(...);
+    public static boolean verified$default(...);
+    public long getStartTimeTicks();
+}
+-keep,allowobfuscation interface com.nezhahq.agent.mcp.transport.HelperProcessLease { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProcessLease$DefaultImpls { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedReadProtocol {
+    public static ** INSTANCE;
+    public byte[] encode(...);
+    public java.lang.String error(byte);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedReadProtocol$Binding { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol {
+    public static ** INSTANCE;
+    public byte[] encode(...);
+    public ** failure(...);
+    public byte[] encodePin(...);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol$Open { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol$Stage { public <init>(...); }
+-keep,allowobfuscation enum com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol$Operation { public static ** *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.WorkspaceRootSender { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceMutationPin { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedWorkspaceMutations {
+    public <init>(...);
+    public ** upload(...);
+    public ** delete(...);
+}
+-keep,allowobfuscation interface com.nezhahq.agent.mcp.transport.HelperLauncher { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceRootPin {
+    public java.lang.String getPath();
+    public long getDevice();
+    public long getInode();
+    public long getMountId();
+    public android.os.ParcelFileDescriptor duplicateDescriptor();
+    public void verifyLocation();
+    public void close();
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceTransferredRoot {
+    public static ** Companion;
+    public void close();
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceTransferredRoot$Companion { public ** take(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFiles$Companion { public int deletePinned(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceMutationPin {
+    public ** getRoot();
+    public long getTargetDevice();
+    public long getTargetInode();
+    public int getTargetUid();
+    public void close();
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFiles { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceDownload { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceUpload { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceReceipt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFailure { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.McpHelperTransport { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperLifecycleOwner { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperDeadline { public *; }
@@ -107,6 +184,10 @@
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.OwnedMcpResult { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperBackend { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperFailure { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transfer.TransferSession { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transfer.TransferTimeouts { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.R2WorkspaceAccess { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFiles { public <init>(...); }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedGateway** { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedService { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedHelperAuthority { public *; }

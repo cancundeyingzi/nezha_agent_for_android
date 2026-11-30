@@ -77,14 +77,14 @@ class TaskExecutorTest {
     }
 
     @Test
-    fun unsupportedMcpTypesReturnExplicitFailure() = runBlocking {
-        val task = Task.newBuilder().setId(18L).setType(TaskTypes.FS_WRITE).build()
+    fun remoteConfigMutationReturnsExplicitFailure() = runBlocking {
+        val task = Task.newBuilder().setId(18L).setType(TaskTypes.APPLY_CONFIG).build()
 
         val result = TaskExecutor.executeTask(task, RemoteCapabilities())
 
-        assertEquals(TaskTypes.FS_WRITE, result.type)
+        assertEquals(TaskTypes.APPLY_CONFIG, result.type)
         assertFalse(result.successful)
-        assertEquals(TaskTypes.unsupportedMessage(TaskTypes.FS_WRITE), result.data)
+        assertEquals(TaskTypes.unsupportedMessage(TaskTypes.APPLY_CONFIG), result.data)
     }
 
     @Test

@@ -51,6 +51,7 @@ class UiConfigurationCoordinatorTest {
         coordinator.editSimulator { it.copy(secret = "new-simulator") }
         coordinator.saveTools(KeepAliveSettings(audio = true))
         coordinator.saveCapability(RemoteCapability.SHELL, true)
+        coordinator.saveMcpWorkDirectory { error("Unavailable storage cannot create a directory.") }
         assertEquals(0, repository.writes.get())
         assertEquals("edited.invalid", coordinator.state.value.connection.server)
         assertEquals("new-simulator", coordinator.state.value.simulator.secret)

@@ -59,6 +59,8 @@ open class StubConfigRepository : ConfigRepository {
 
     override fun saveAutoStart(enabled: Boolean): Result<Unit> = unsupported()
 
+    override fun saveMcpWorkDirectory(directory: String): Result<Unit> = unsupported()
+
     override fun saveAutoStartPromptResult(enabled: Boolean): Result<Unit> = unsupported()
 
     override fun saveSimulator(draft: SimulatorDraft): Result<Unit> = unsupported()

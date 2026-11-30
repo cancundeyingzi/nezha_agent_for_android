@@ -58,7 +58,14 @@ internal class ControllerRepository : ConfigRepository {
         return saveToolsHook().onSuccess { snapshot = snapshot.copy(tools = settings) }
     }
     override fun saveRemoteCapability(capability: RemoteCapability, enabled: Boolean): Result<Unit> {
-        writes.incrementAndGet(); return Result.success(Unit)
+        writes.incrementAndGet()
+        snapshot = snapshot.copy(capabilities = snapshot.capabilities.withCapability(capability, enabled))
+        return Result.success(Unit)
+    }
+    override fun saveMcpWorkDirectory(directory: String): Result<Unit> {
+        writes.incrementAndGet()
+        snapshot = snapshot.copy(capabilities = snapshot.capabilities.copy(mcpWorkDirectory = directory))
+        return Result.success(Unit)
     }
     override fun saveAutoStart(enabled: Boolean): Result<Unit> {
         writes.incrementAndGet(); snapshot = snapshot.copy(autoStart = snapshot.autoStart.copy(enabled = enabled)); return Result.success(Unit)
