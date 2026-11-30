@@ -2,6 +2,7 @@ package com.nezhahq.agent.util
 
 import android.content.Context
 import com.nezhahq.agent.core.config.StorageStatus
+import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.core.model.SimulatedDeviceConfig
 import com.nezhahq.agent.core.security.RootModeMutationCoordinator
 import java.io.File
@@ -29,9 +30,10 @@ internal object ConfigStore {
     ))
 
     fun setEnableAutoStart(context: Context, enable: Boolean): Boolean = commit(context, mapOf("enable_auto_start" to enable))
-    fun setEnableRemoteCommand(context: Context, enable: Boolean): Boolean = commit(context, mapOf("enable_remote_command" to enable))
-    fun setEnableRemoteFileManager(context: Context, enable: Boolean): Boolean = commit(context, mapOf("enable_remote_file_manager" to enable))
-    fun setEnableRemoteNat(context: Context, enable: Boolean): Boolean = commit(context, mapOf("enable_remote_nat" to enable))
+    fun setRemoteCapability(context: Context, capability: RemoteCapability, enabled: Boolean): Boolean =
+        commit(context, mapOf(capability.storageKey to enabled))
+    fun setMcpWorkDirectory(context: Context, directory: String): Boolean =
+        commit(context, mapOf(MCP_WORK_DIRECTORY_KEY to directory))
 
     fun saveSimulatorConfig(context: Context, server: String, port: Int, secret: String, useTls: Boolean, threadCount: Int): Boolean =
         commit(context, mapOf(

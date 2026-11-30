@@ -5,11 +5,14 @@ import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.task.RemoteCapabilityPolicy
 import com.nezhahq.agent.core.task.TaskTypes
 import com.nezhahq.agent.util.readLimitedUtf8
+import com.nezhahq.agent.util.TcpConnector
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -19,6 +22,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import proto.Nezha.Task
+import proto.Nezha.TaskResult
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -29,6 +33,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+/** JVM probe and policy cases have no installed APK or Android helper. */
+internal suspend fun TaskExecutor.executeTask(
+    task: Task, capabilities: RemoteCapabilities, tcpConnector: TcpConnector = TcpConnector.shared
+): TaskResult = executeTask(task, capabilities, "unused-in-jvm-tests.apk", tcpConnector)
 
 class TaskExecutorTest {
 
@@ -68,14 +77,14 @@ class TaskExecutorTest {
     }
 
     @Test
-    fun unsupportedMcpTypesReturnExplicitFailure() = runBlocking {
-        val task = Task.newBuilder().setId(18L).setType(TaskTypes.FS_WRITE).build()
+    fun remoteConfigMutationReturnsExplicitFailure() = runBlocking {
+        val task = Task.newBuilder().setId(18L).setType(TaskTypes.APPLY_CONFIG).build()
 
         val result = TaskExecutor.executeTask(task, RemoteCapabilities())
 
-        assertEquals(TaskTypes.FS_WRITE, result.type)
+        assertEquals(TaskTypes.APPLY_CONFIG, result.type)
         assertFalse(result.successful)
-        assertEquals(TaskTypes.unsupportedMessage(TaskTypes.FS_WRITE), result.data)
+        assertEquals(TaskTypes.unsupportedMessage(TaskTypes.APPLY_CONFIG), result.data)
     }
 
     @Test
@@ -226,6 +235,47 @@ class TaskExecutorTest {
     }
 
     @Test
+    fun commandTimeoutReportsFailureWithOutputReadBeforeThePipeClosed() = runBlocking {
+        val prefix = "第一步已完成\n"
+        val input = BlockingInputStream(prefix)
+        val clock = TestClock()
+        val harness = ExecutionHarness(FakeProcess(input), clock, delayMillis = {
+            input.readStarted.await()
+            clock.now = 100
+        })
+
+        val execution = withTimeout(5_000) { withContext(Dispatchers.IO) { harness.run() } }
+        val result = TaskResult.newBuilder().setId(4).setType(TaskTypes.COMMAND)
+        var now = 10L
+        TaskExecutor.reportCommandResult(result, { now }) {
+            now += 2_000_000_000L
+            execution
+        }
+
+        assertFalse(result.successful)
+        assertEquals(2f, result.delay, 0f)
+        assertEquals("Command execution timed out after 2s.\n$prefix", result.data)
+        assertEquals(1, harness.destroyCalls.get())
+        assertTrue(harness.process.allStreamsClosed)
+    }
+
+    @Test
+    fun commandReportsFractionalMonotonicSecondsForSuccessNonzeroExitAndLaunchFailure() = runBlocking {
+        for (code in listOf(0, 7, null)) {
+            var now = 8_000_000_000L
+            val result = TaskResult.newBuilder()
+            TaskExecutor.reportCommandResult(result, { now }) {
+                now += 1_250_000_000L
+                if (code == null) throw IOException("Launch failed")
+                ProcessExecutionResult.Exited(code, "command output")
+            }
+            assertEquals(1.25f, result.delay, 0f)
+            assertEquals(code == 0, result.successful)
+            assertEquals(if (code == null) "Launch failed" else "command output", result.data)
+        }
+    }
+
+    @Test
     fun orchestratorRejectsExitAfterAbsoluteDeadline() = runBlocking {
         val clock = TestClock()
         lateinit var process: FakeProcess
@@ -253,7 +303,7 @@ class TaskExecutorTest {
             }
         }
 
-        assertTrue(input.awaitReadStarted(1, TimeUnit.SECONDS))
+        withTimeout(1_000) { input.readStarted.await() }
         job.cancel()
         try {
             withTimeout(1_000) { job.join() }
@@ -264,6 +314,36 @@ class TaskExecutorTest {
         assertTrue(cancellationRethrown.get())
         assertEquals(1, harness.destroyCalls.get())
         assertTrue(harness.process.allStreamsClosed)
+    }
+
+    @Test
+    fun cancellationReleasesTheWorkerWhileGroupExitIsStillUnconfirmed() = runBlocking {
+        val polling = CompletableDeferred<Unit>()
+        val release = AtomicBoolean()
+        val terminated = AtomicBoolean()
+        val process = object : CommandProcess {
+            override fun openOutput() = ByteArrayInputStream(byteArrayOf())
+            override fun exitValue(): Int {
+                polling.complete(Unit)
+                if (!release.get()) throw IllegalThreadStateException()
+                return 0
+            }
+            override fun terminate() { terminated.set(true) }
+            override fun close() = Unit
+        }
+        val orchestrator = ProcessExecutionOrchestrator(ProcessCompatibility(23, {}))
+        val job = launch(Dispatchers.IO) {
+            orchestrator.executeUntil(process, System.nanoTime() + TimeUnit.SECONDS.toNanos(10), 64)
+        }
+        try {
+            withTimeout(2_000) { polling.await() }
+            job.cancel()
+            withTimeout(2_000) { job.join() }
+            assertTrue(terminated.get())
+        } finally {
+            release.set(true)
+            job.cancel()
+        }
     }
 
     @Test
@@ -305,7 +385,13 @@ class TaskExecutorTest {
             delayMillis = delayMillis
         )
 
-        suspend fun run(): ProcessExecutionResult = orchestrator.executeUntil(process, 100, 1024)
+        private val command = object : CommandProcess {
+            override fun openOutput(): InputStream = process.inputStream
+            override fun exitValue(): Int = process.exitValue()
+            override fun terminate() = compatibility.terminate(process)
+            override fun close() = compatibility.closeStreams(process)
+        }
+        suspend fun run(): ProcessExecutionResult = orchestrator.executeUntil(command, 100, 1024)
     }
 
     private class TestClock(@Volatile var now: Long = 0)
@@ -391,8 +477,9 @@ class TaskExecutorTest {
         }
     }
 
-    private class BlockingInputStream : InputStream() {
-        private val readStarted = CountDownLatch(1)
+    private class BlockingInputStream(prefix: String = "") : InputStream() {
+        val readStarted = CompletableDeferred<Unit>()
+        private val prefixBytes = ByteArrayInputStream(prefix.toByteArray())
         private val released = CountDownLatch(1)
         @Volatile private var closed = false
 
@@ -401,8 +488,10 @@ class TaskExecutorTest {
             return if (read(oneByte, 0, 1) == -1) -1 else oneByte[0].toInt() and 0xff
         }
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            readStarted.countDown()
-            released.await()
+            val count = prefixBytes.read(buffer, offset, length)
+            if (count > 0) return count
+            readStarted.complete(Unit)
+            assertTrue("Blocked stdout was not closed within 3 seconds", released.await(3, TimeUnit.SECONDS))
             if (closed) throw IOException("closed")
             return -1
         }
@@ -410,7 +499,6 @@ class TaskExecutorTest {
             closed = true
             released.countDown()
         }
-        fun awaitReadStarted(timeout: Long, unit: TimeUnit): Boolean = readStarted.await(timeout, unit)
         fun release() = released.countDown()
     }
 }

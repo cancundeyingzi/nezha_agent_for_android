@@ -40,3 +40,6 @@
 -keep class com.nezhahq.agent.mcp.privileged.HelperCleanupMain {
     public static void main(java.lang.String[]);
 }
+-keep class com.nezhahq.agent.executor.LegacyProcessMain {
+    public static void main(java.lang.String[]);
+}

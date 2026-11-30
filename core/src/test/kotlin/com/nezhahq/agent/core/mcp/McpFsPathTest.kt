@@ -1,9 +1,21 @@
 package com.nezhahq.agent.core.mcp
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class McpFsPathTest {
+    @Test fun localWorkDirectoryGrantsCannotBeSilentlyWidenedByCleaning() {
+        assertTrue(McpFsPath.isValidWorkDirectory(""))
+        assertTrue(McpFsPath.isValidWorkDirectory("/storage/emulated/0/Download/设备 文件"))
+        val invalid = listOf("/", "relative", "/a/..", "/a/../b", "/a//b", "/a/", "/a/./b",
+            "/a\u0000b", "/a\nb", "/\uD800", "/" + "目".repeat(1365))
+        for (path in invalid) {
+            assertFalse(McpFsPath.isValidWorkDirectory(path))
+        }
+    }
+
     @Test fun cleanMatchesLinuxLexicalRulesAndRemovesFinalSlashBeforeNoFollowOpen() {
         mapOf(
             "/" to "/", "////" to "/", "/.." to "/", "/../../a" to "/a",

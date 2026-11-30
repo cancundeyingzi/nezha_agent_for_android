@@ -1,5 +1,7 @@
 package com.nezhahq.agent.executor
 
+import com.nezhahq.agent.mcp.workspace.WorkspaceFileCoordinator
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 
@@ -17,7 +19,8 @@ internal class UploadSession private constructor(
     val targetPath: String,
     val declaredSize: Long,
     val cacheFile: File,
-    private val stream: FileOutputStream
+    private val stream: FileOutputStream,
+    private val space: Closeable
 ) {
     @Volatile
     var received: Long = 0L
@@ -43,7 +46,7 @@ internal class UploadSession private constructor(
         received = nextReceived
         return if (isComplete) {
             stream.flush()
-            stream.close()
+            close()
             UploadWriteResult.Complete
         } else {
             UploadWriteResult.AwaitingMore
@@ -52,7 +55,7 @@ internal class UploadSession private constructor(
 
     @Synchronized
     fun close() {
-        stream.close()
+        try { stream.close() } finally { space.close() }
     }
 
     @Synchronized
@@ -66,8 +69,15 @@ internal class UploadSession private constructor(
 
         fun create(targetPath: String, declaredSize: Long, cacheFile: File): UploadSession {
             validateDeclaredSize(declaredSize)
-            cacheFile.parentFile?.mkdirs()
-            return UploadSession(targetPath, declaredSize, cacheFile, FileOutputStream(cacheFile))
+            val parent = requireNotNull(cacheFile.absoluteFile.parentFile)
+            parent.mkdirs()
+            val space = WorkspaceFileCoordinator.reserveLegacySpace(parent, declaredSize)
+            try {
+                return UploadSession(targetPath, declaredSize, cacheFile, FileOutputStream(cacheFile), space)
+            } catch (failure: Throwable) {
+                space.close()
+                throw failure
+            }
         }
 
         fun validateDeclaredSize(declaredSize: Long) {

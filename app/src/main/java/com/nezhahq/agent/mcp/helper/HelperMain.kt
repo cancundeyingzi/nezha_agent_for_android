@@ -27,21 +27,23 @@ object HelperMain {
         System.setErr(discard)
         val isolation = AndroidHelperIsolation()
         try {
-            if (args.size != 4) return
+            val scopedDownload = args.size == 5 && args[4] == HelperProtocol.SCOPED_READ_ARGUMENT
+            val scopedMutation = args.size == 5 && args[4] == HelperProtocol.SCOPED_MUTATION_ARGUMENT
+            if (args.size != 4 && !scopedDownload && !scopedMutation) return
             val nonce = HelperProtocol.parseNonce(args[0]) ?: return
             val lifetime = args[3].toIntOrNull()?.takeIf { it in 1..HelperProtocol.MAX_LIFETIME_MILLIS } ?: return
             val directory = File(args[1])
             val temporary = File(args[2])
             if (!directory.isAbsolute || !temporary.isAbsolute) return
             HelperSession(isolation, HelperSession.handlers(directory, temporary, AndroidFsAccess()))
-                .run(input, output, nonce, lifetime)
+                .run(input, output, nonce, lifetime, scopedDownload, scopedMutation)
         } catch (_: Throwable) {
             // No raw request, environment, output or exception text goes into platform logs.
         } finally { isolation.terminate() }
     }
 }
 
-private class AndroidHelperIsolation : HelperIsolation {
+internal class AndroidHelperIsolation : HelperIsolation {
     private val ownedGroup = AtomicInteger(0)
     private val terminating = AtomicBoolean(false)
 

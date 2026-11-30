@@ -9,7 +9,7 @@ internal enum class TrafficSource {
 }
 
 internal data class TrafficReading(
-    val snapshot: TrafficSnapshot,
+    val counters: TrafficCounters,
     val source: TrafficSource
 )
 
@@ -32,7 +32,7 @@ internal class TrafficSourceSelector(
 
     fun read(
         candidates: List<TrafficSource>,
-        reader: (TrafficSource) -> TrafficSnapshot?
+        reader: (TrafficSource) -> TrafficCounters?
     ): TrafficReading? {
         val selected = selectedSource?.takeIf { it in candidates }
         var checkedPreferred: TrafficSource? = null
@@ -96,7 +96,7 @@ internal class NetworkSpeedSampler {
         consecutiveMissingSamples = 0
         baseline = TimedTrafficReading(current, nowMs)
         if (previous == null) {
-            reportedSnapshot = current.snapshot
+            reportedSnapshot = current.counters.total
             return reportedSnapshot.toSample().also { lastSample = it }
         }
         if (current.source != previous.reading.source) {
@@ -104,11 +104,7 @@ internal class NetworkSpeedSampler {
         }
 
         val elapsedMs = nowMs - previous.atMs
-        val rxDelta = current.snapshot.rxBytes - previous.reading.snapshot.rxBytes
-        val txDelta = current.snapshot.txBytes - previous.reading.snapshot.txBytes
-        if (rxDelta < 0L || txDelta < 0L) {
-            return reportedSnapshot.toSample().also { lastSample = it }
-        }
+        val (rxDelta, txDelta) = current.counters.deltaFrom(previous.reading.counters)
 
         reportedSnapshot = TrafficSnapshot(
             addSaturating(reportedSnapshot.rxBytes, rxDelta),
@@ -153,3 +149,26 @@ internal class NetworkSpeedSampler {
         val ZERO_SAMPLE = NetworkSample(TrafficSnapshot(0L, 0L), 0L, 0L)
     }
 }
+
+private fun TrafficCounters.deltaFrom(previous: TrafficCounters): TrafficSnapshot {
+    val currentInterfaces = interfaces
+    val previousInterfaces = previous.interfaces
+    if (currentInterfaces == null && previousInterfaces == null) {
+        val rx = total.rxBytes - previous.total.rxBytes
+        val tx = total.txBytes - previous.total.txBytes
+        return if (rx >= 0L && tx >= 0L) TrafficSnapshot(rx, tx) else TrafficSnapshot(0L, 0L)
+    }
+    if (currentInterfaces == null || previousInterfaces == null) return TrafficSnapshot(0L, 0L)
+
+    var rx = 0L
+    var tx = 0L
+    for ((name, counters) in currentInterfaces) {
+        val baseline = previousInterfaces[name] ?: continue
+        rx = addSaturating(rx, counterDelta(counters.rxBytes, baseline.rxBytes))
+        tx = addSaturating(tx, counterDelta(counters.txBytes, baseline.txBytes))
+    }
+    return TrafficSnapshot(rx, tx)
+}
+
+private fun counterDelta(current: Long?, previous: Long?): Long =
+    if (current != null && previous != null) (current - previous).coerceAtLeast(0L) else 0L

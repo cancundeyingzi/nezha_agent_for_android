@@ -19,7 +19,10 @@ import kotlin.coroutines.resumeWithException
 enum class HelperBackend { APPLICATION, ROOT, SHIZUKU }
 
 /** Only program-generated nonce/lifetime and trusted local installation paths reach launch argv. */
-data class HelperLaunchSpec(val nonce: ByteArray, val lifetimeMillis: Int)
+data class HelperLaunchSpec(val nonce: ByteArray, val lifetimeMillis: Int, val scopedDownload: Boolean = false,
+                           val scopedMutation: Boolean = false) {
+    init { require(!scopedDownload || !scopedMutation) }
+}
 
 /**
  * DEV06 implements this boundary for an explicitly selected high privilege backend. No fallback.
@@ -46,7 +49,19 @@ interface HelperProcessLease : AutoCloseable {
     fun acceptIdentity(hello: HelperProtocol.Hello)
     /** Runs in the same deadline-bounded protocol worker as the first REQUEST write. */
     fun beforeRequest() = Unit
+    /** A high-UID read can publish buffered data only while the captured permission is live. */
+    fun requireReadGrant(): Unit = throw ProtocolFailure()
+    fun observeReadRevocation(listener: () -> Unit): AutoCloseable = throw ProtocolFailure()
+    fun retainReadGrant(): HelperReadGrant = throw ProtocolFailure()
+    /** On success the lease owns this resource through proven exit, including cancelled pipe IO. */
+    fun retainMutationPin(pin: AutoCloseable): Unit = throw ProtocolFailure()
+    /** The authenticated v4 child has sent its terminal and cannot perform another namespace mutation. */
+    fun finishMutationProtocol() = Unit
     override fun close()
+}
+
+interface HelperReadGrant : AutoCloseable {
+    fun requireLive()
 }
 
 class HelperFailure(val error: McpBusinessError) : Exception(error.message)

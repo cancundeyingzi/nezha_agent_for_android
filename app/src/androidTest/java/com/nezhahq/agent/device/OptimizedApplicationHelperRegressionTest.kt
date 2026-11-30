@@ -15,6 +15,7 @@ import com.nezhahq.agent.mcp.transport.HelperDeadline
 import com.nezhahq.agent.mcp.transport.HelperExchangeResult
 import com.nezhahq.agent.mcp.transport.HelperLifecycleOwner
 import com.nezhahq.agent.mcp.transport.HelperLaunchSpec
+import com.nezhahq.agent.mcp.transport.HelperProtocol
 import com.nezhahq.agent.mcp.transport.McpHelperTransport
 import java.io.File
 import java.io.FileDescriptor
@@ -103,6 +104,41 @@ class OptimizedApplicationHelperRegressionTest {
             val reported = AssertionError("Native helper state: ${native.details()}", failure)
             originalFailure = reported
             throw reported
+        } finally {
+            cleanup(owner, native, directory, originalFailure)
+        }
+    }
+
+    @Test fun optimizedV2HelperRejectsWorkspaceRequestsWithoutTouchingTheirTarget() = runBlocking {
+        val directory = File(deviceApplication.filesDir, "device-helper-boundary-${UUID.randomUUID()}").apply { check(mkdir()) }
+        val target = File(directory, "fixture").apply { writeText("original") }
+        val owner = HelperLifecycleOwner()
+        val native = NativeLaunchProbe(owner)
+        var originalFailure: Throwable? = null
+        try {
+            for (type in listOf(TaskTypes.FS_WRITE, TaskTypes.FS_DELETE, TaskTypes.FS_TRANSFER)) {
+                val nonce = HelperProtocol.nonce()
+                native.launcher.launch(HelperLaunchSpec(nonce, 15_000)).use { lease ->
+                    val reader = HelperProtocol.Reader(lease.stdout)
+                    val hello = HelperProtocol.decodeHello(reader.payload(reader.header(setOf(HelperProtocol.Kind.HELLO))))
+                    assertTrue(hello.verified(nonce, Process.myUid()))
+                    lease.acceptIdentity(hello)
+                    lease.beforeRequest()
+                    val data = JSONObject().put("path", target.path)
+                    if (type == TaskTypes.FS_WRITE) data.put("content", "replacement")
+                    if (type == TaskTypes.FS_TRANSFER) data.put("stream_id", "fixture").put("op", "download")
+                    val request = HelperProtocol.Request(1, type, 5_000, 0, data.toString())
+                    HelperProtocol.Writer(lease.stdin).frame(HelperProtocol.Kind.REQUEST, HelperProtocol.encodeRequest(request))
+                    val denied = reader.header(setOf(HelperProtocol.Kind.UNAVAILABLE))
+                    assertEquals(0, reader.payload(denied).size)
+                    assertEquals("original", target.readText())
+                }
+            }
+            owner.close(10_000)
+            native.assertReaped()
+        } catch (failure: Throwable) {
+            originalFailure = failure
+            throw failure
         } finally {
             cleanup(owner, native, directory, originalFailure)
         }

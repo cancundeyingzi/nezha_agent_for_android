@@ -1,115 +1,100 @@
 package com.nezhahq.agent.collector
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
-import org.junit.Test
+import com.nezhahq.agent.SilentLoggerRule
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
 
 class GpuHardwareInfoCacheTest {
-    @Test
-    fun concurrentCallersShareOneCompleteHardwareInfoPair() {
-        val cache = GpuHardwareInfoCache()
-        val callerCount = 12
-        val executor = Executors.newFixedThreadPool(callerCount)
-        val ready = CountDownLatch(callerCount)
-        val start = CountDownLatch(1)
-        val queryStarted = CountDownLatch(1)
-        val finishQuery = CountDownLatch(1)
-        val queryCount = AtomicInteger()
+    @get:Rule val logger = SilentLoggerRule()
 
+    @Test fun concurrentCollectorsReturnWhileOneQueryRunsAndReuseTheCompletePair() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val queries = AtomicInteger()
+        val expected = "Renderer" to "Vendor"
+        val cache = GpuHardwareInfoCache(query = {
+            queries.incrementAndGet()
+            entered.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            expected
+        })
+        val callers = Executors.newFixedThreadPool(8)
         try {
-            val results = (1..callerCount).map { caller ->
-                executor.submit(Callable {
-                    ready.countDown()
-                    check(start.await(5, TimeUnit.SECONDS))
-                    cache.getOrQuery {
-                        queryCount.incrementAndGet()
-                        queryStarted.countDown()
-                        check(finishQuery.await(5, TimeUnit.SECONDS))
-                        "Renderer $caller" to "Vendor $caller"
-                    }
-                })
+            val reads = List(16) {
+                callers.submit(Callable { GpuCollector(hardwareInfo = cache).getGpuNames() })
             }
-
-            assertTrue(ready.await(5, TimeUnit.SECONDS))
-            start.countDown()
-            assertTrue(queryStarted.await(5, TimeUnit.SECONDS))
-            finishQuery.countDown()
-
-            val hardwareInfo = results.map { it.get(5, TimeUnit.SECONDS) }
-            val first = hardwareInfo.first()!!
-            assertEquals(1, queryCount.get())
-            assertEquals(first.first.removePrefix("Renderer "), first.second.removePrefix("Vendor "))
-            hardwareInfo.forEach { assertSame(first, it) }
-            assertSame(first, cache.getOrQuery { error("Success must be reused") })
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            reads.forEach { assertTrue(it.get(2, TimeUnit.SECONDS).isEmpty()) }
+            assertEquals(1, queries.get())
+            release.countDown()
+            assertEquals(expected.first, withTimeout(5_000) { cache.awaitName() })
+            assertSame(expected, cache.cachedInfo)
+            assertEquals(listOf(expected.first), GpuCollector(hardwareInfo = cache).getGpuNames())
+            assertEquals(1, queries.get())
         } finally {
-            start.countDown()
-            finishQuery.countDown()
-            executor.shutdownNow()
-            executor.awaitTermination(5, TimeUnit.SECONDS)
+            release.countDown()
+            callers.shutdownNow()
         }
     }
 
-    @Test
-    fun nullQueryCanRetryAndOnlySuccessIsCached() {
-        val cache = GpuHardwareInfoCache()
-        val expected = "Renderer" to "Vendor"
-        var queryCount = 0
-
-        assertNull(cache.getOrQuery {
-            queryCount++
-            null
-        })
-        assertSame(expected, cache.getOrQuery {
-            queryCount++
-            expected
-        })
-        assertSame(expected, cache.getOrQuery { error("Success must be reused") })
-        assertEquals(2, queryCount)
-    }
-
-    @Test
-    fun thrownQueryCanRetryWithoutCachingFailure() {
-        val cache = GpuHardwareInfoCache()
-        val failure = IllegalStateException("query failed")
-        val expected = "Renderer" to "Vendor"
-        var queryCount = 0
-
-        try {
-            cache.getOrQuery {
-                queryCount++
-                throw failure
+    @Test fun nullAndDriverFailureRetryOnlyAfterCooldownAndNeverReplaceSuccess() = runBlocking {
+        val now = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) }
+        val starts = mutableListOf<Long>()
+        val cooldown = 40L
+        val cache = GpuHardwareInfoCache(query = {
+            starts.add(now())
+            when (starts.size) {
+                1 -> null
+                2 -> throw UnsatisfiedLinkError("driver unavailable")
+                else -> "Renderer" to "Vendor"
             }
-            fail("Query exception must reach the caller")
-        } catch (caught: IllegalStateException) {
-            assertSame(failure, caught)
-        }
+        }, nowMillis = now, retryDelayMillis = cooldown)
 
-        assertSame(expected, cache.getOrQuery {
-            queryCount++
-            expected
-        })
-        assertSame(expected, cache.getOrQuery { error("Success must be reused") })
-        assertEquals(2, queryCount)
+        withTimeout(5_000) {
+            assertEquals("Renderer", cache.awaitName())
+            assertEquals("Renderer", cache.awaitName())
+            assertEquals(3, starts.size)
+            assertTrue(starts.zipWithNext().all { (first, next) -> next - first >= cooldown })
+        }
     }
 
-    @Test
-    fun independentCachesDoNotShareHardwareInfo() {
-        val firstCache = GpuHardwareInfoCache()
-        val secondCache = GpuHardwareInfoCache()
-        val firstInfo = "First renderer" to "First vendor"
-        val secondInfo = "Second renderer" to "Second vendor"
-
-        assertSame(firstInfo, firstCache.getOrQuery { firstInfo })
-        assertSame(secondInfo, secondCache.getOrQuery { secondInfo })
-        assertSame(firstInfo, firstCache.getOrQuery { error("First success must be reused") })
-        assertSame(secondInfo, secondCache.getOrQuery { error("Second success must be reused") })
+    @Test fun cancellingTheLastWaiterDuringCooldownLeavesNoBackgroundRetries() = runBlocking {
+        val queries = AtomicInteger()
+        val clockReads = AtomicInteger()
+        val waitingForRetry = CompletableDeferred<Unit>()
+        val cooldown = 100L
+        val cache = GpuHardwareInfoCache(
+            query = {
+                queries.incrementAndGet()
+                null
+            },
+            nowMillis = {
+                // The worker records failure first, then the waiter reads the remaining cooldown.
+                if (clockReads.incrementAndGet() == 2) waitingForRetry.complete(Unit)
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+            },
+            retryDelayMillis = cooldown
+        )
+        val waiter = launch { cache.awaitName() }
+        withTimeout(5_000) {
+            waitingForRetry.await()
+            waiter.cancelAndJoin()
+        }
+        val queriesAtStop = queries.get()
+        delay(cooldown * 2)
+        assertEquals(queriesAtStop, queries.get())
+        assertNull(cache.cachedInfo)
     }
 }

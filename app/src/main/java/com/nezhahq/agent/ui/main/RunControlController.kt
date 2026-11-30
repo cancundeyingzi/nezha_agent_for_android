@@ -5,14 +5,18 @@ import com.nezhahq.agent.core.model.ConnectionDraft
 import com.nezhahq.agent.core.model.KeepAliveSettings
 import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.core.platform.VpnTrafficCompatibility
+import com.nezhahq.agent.service.AgentStopRequest
+import com.nezhahq.agent.service.AgentStopState
 import com.nezhahq.agent.ui.UiEvents
 import com.nezhahq.agent.util.Logger
 import com.nezhahq.agent.util.SafeErrorText
 import com.nezhahq.agent.util.PermissionChecker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -20,9 +24,9 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal interface RunControlPlatform {
     val sdkInt: Int
+    val agentStopState: StateFlow<AgentStopState>
     fun startAgent()
-    fun stopAgent()
-    fun refreshCapabilities()
+    fun stopAgent(): AgentStopRequest
     suspend fun readPermissions(autoStartEnabled: Boolean): List<PermissionChecker.PermissionItem>
 }
 
@@ -35,13 +39,16 @@ internal class RunControlController(
     private val newUuid: () -> String = { UUID.randomUUID().toString() }
 ) {
     private val mutable = MutableStateFlow(RunControlState(
-        vpnCompatibilityAvailable = VpnTrafficCompatibility.isSupported(platform.sdkInt)
+        vpnCompatibilityAvailable = VpnTrafficCompatibility.isSupported(platform.sdkInt),
+        stop = platform.agentStopState.value
     ))
     val state = mutable.asStateFlow()
     private var acceptedStart: PendingStart? = null
     private var permissionRefresh: Job? = null
+    private var stopObservation: Job? = null
 
     fun start(notificationPermissionGranted: Boolean) {
+        if (platform.agentStopState.value.blocksStart) { events.send("探针仍在停止或等待清理，请稍候或重试停止"); return }
         if (acceptedStart != null || !configuration.requireStorage("启动探针")) return
         val snapshot = configuration.state.value
         val fields = snapshot.connection
@@ -80,12 +87,31 @@ internal class RunControlController(
 
     fun stop() {
         invalidateStart()
-        if (platformAction("停止探针", platform::stopAgent)) events.send("后台探针服务已停止")
+        if (stopObservation?.isActive == true) return
+        val request = try { platform.stopAgent() } catch (failure: Exception) {
+            events.sendLong(SafeErrorText.display("停止探针失败，请重试", failure))
+            return
+        }
+        update { it.copy(stop = platform.agentStopState.value) }
+        if (platform.agentStopState.value.blocksStart) events.send("正在停止探针…")
+        stopObservation = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                request.await()
+                if (platform.agentStopState.value.requestId == request.id) events.send("后台探针服务已停止")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                events.sendLong(SafeErrorText.display("探针清理未完成，请重试停止", failure))
+            } finally {
+                update { it.copy(stop = platform.agentStopState.value) }
+            }
+        }
     }
 
     fun resetUi() { invalidateStart(); update { it.copy(showAutoStartPrompt = false) } }
 
     private fun isCurrent(intent: PendingStart): Boolean = acceptedStart == intent &&
+        !platform.agentStopState.value.blocksStart &&
         configuration.state.value.let { it.connectionVersion == intent.configurationVersion && it.canPersist }
 
     private fun discardInvalidStart(intent: PendingStart) {
@@ -123,9 +149,7 @@ internal class RunControlController(
     private fun saveToolSettings(settings: KeepAliveSettings) = configuration.saveTools(settings) {
         events.sendLong("配置已保存，请在主页停止并重新启动探针以生效")
     }
-    fun capabilityChanged(capability: RemoteCapability, enabled: Boolean) = configuration.saveCapability(capability, enabled) {
-        platformAction("刷新运行中的远程权限", platform::refreshCapabilities)
-    }
+    fun capabilityChanged(capability: RemoteCapability, enabled: Boolean) = configuration.saveCapability(capability, enabled)
 
     fun refreshPermissions() {
         if (configuration.state.value.loading || permissionRefresh?.isActive == true) return

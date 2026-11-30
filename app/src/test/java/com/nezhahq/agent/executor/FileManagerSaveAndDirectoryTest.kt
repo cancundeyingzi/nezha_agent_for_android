@@ -6,8 +6,8 @@ import com.nezhahq.agent.SilentLoggerRule
 import com.nezhahq.agent.util.ShellCommandResult
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
@@ -23,86 +23,110 @@ class FileManagerSaveAndDirectoryTest {
     @get:Rule val logger = SilentLoggerRule()
     @get:Rule val temporary = TemporaryFolder()
 
-    @Test fun aSameLengthOldFileCannotTurnACopyFailureIntoUploadSuccess() = runBlocking {
+    @Test fun sameLengthOldFileCannotTurnAFailedSaveIntoSuccess() = runBlocking {
         val target = temporary.newFile().apply { writeText("old") }
         val response = upload(target, ShellCommandResult("sensitive shell detail", 72, outputComplete = true))
-        assertError(response, "复制文件失败")
+        assertError(response, "写入临时文件失败")
         assertEquals("old", target.readText())
         assertFalse(logger.messages.any { "sensitive shell detail" in it })
         assertFalse(response.toString(Charsets.UTF_8).contains("sensitive shell detail"))
     }
 
-    @Test fun chmodFailureDoesNotEmitCompletionEvenAfterTheCopySucceeded() = runBlocking {
+    @Test fun metadataOrReplaceFailureNeverEmitsCompletion() = runBlocking {
         val target = temporary.newFile().apply { writeText("old") }
-        val response = upload(target, ShellCommandResult(exitCode = 73, outputComplete = true)) {
-            target.writeText("new")
+        for (exit in listOf(73, 76)) {
+            assertError(upload(target, ShellCommandResult(exitCode = exit, outputComplete = true)), "文件保存失败")
+            assertEquals("old", target.readText())
         }
-        assertError(response, "设置目标权限失败")
-        assertEquals("new", target.readText())
     }
 
-    @Test fun missingExitTimeoutAndIncompleteOutputAllRejectTheOldSameLengthTarget() = runBlocking {
+    @Test fun timeoutAndIncompleteInputOrOutputRejectSuccess() = runBlocking {
         val target = temporary.newFile().apply { writeText("old") }
         for (result in listOf(
             ShellCommandResult(),
             ShellCommandResult(exitCode = 0, timedOut = true, outputComplete = true),
             ShellCommandResult(exitCode = 0, outputComplete = false),
             ShellCommandResult(exitCode = 0, outputComplete = true, truncated = true),
-            ShellCommandResult(exitCode = 71, outputComplete = true)
+            ShellCommandResult(exitCode = 0, outputComplete = true, inputDelivered = false),
+            ShellCommandResult(exitCode = 75, outputComplete = true)
         )) assertError(upload(target, result), "文件保存失败")
         assertEquals("old", target.readText())
     }
 
-    @Test fun aSuccessfulPrivilegedSaveStillRequiresTheExpectedLength() = runBlocking {
-        val target = temporary.newFile().apply { writeText("old") }
-        val success = upload(target, ShellCommandResult(exitCode = 0, outputComplete = true)) { target.writeText("new") }
-        assertArrayEquals("NZUP".toByteArray(), success)
-        val wrongLength = upload(target, ShellCommandResult(exitCode = 0, outputComplete = true)) { target.writeText("shortened") }
-        assertError(wrongLength, "长度校验失败")
+    @Test fun completeStagedInputIsDeliveredToThePrivilegedWriter() = runBlocking {
+        val target = temporary.newFile()
+        val result = upload(target, ShellCommandResult(exitCode = 0, outputComplete = true)) { input ->
+            assertEquals("new", input.readText())
+            target.writeBytes(input.readBytes())
+        }
+        assertArrayEquals("NZUP".toByteArray(), result)
+        assertEquals("new", target.readText())
     }
 
-    @Test fun aJavaEmptyDirectoryReturnsItsOwnPathAndZeroEntries() = runBlocking {
+    @Test fun emptyJavaAndShellDirectoriesRetainTheirPath() = runBlocking {
         val directory = temporary.newFolder("empty")
-        val result = exchange(listOf(directoryRequest(directory.path)), privileged = false)
-        assertEmptyDirectory(result, directory.path)
+        assertEmptyDirectory(exchange(listOf(directoryRequest(directory.path))), directory.path)
+        val path = File(temporary.root, "shell-only").path
+        val shell = fakeShell { _, _, _ -> ShellCommandResult(exitCode = 0, outputComplete = true) }
+        assertEmptyDirectory(exchange(listOf(directoryRequest(path)), shell), path)
     }
 
-    @Test fun aSuccessfulEmptyShellListingDoesNotFallBackToAnotherPath() = runBlocking {
-        val path = File(temporary.root, "only-visible-to-shell").path
-        var shellCalls = 0
-        val result = exchange(listOf(directoryRequest(path)), privileged = true, shell = { _, _ ->
-            shellCalls++
-            ShellCommandResult(exitCode = 0, outputComplete = true)
-        })
-        assertEmptyDirectory(result, path)
-        assertEquals(1, shellCalls)
-    }
-
-    @Test fun failedOrTruncatedShellListingIsNotAcceptedAsASuccessfulEmptyDirectory() = runBlocking {
+    @Test fun truncatedOrFailedShellListingIsNotAnEmptySuccess() = runBlocking {
         val path = File(temporary.root, "inaccessible").path
-        for (shellResult in listOf(
+        for (result in listOf(
             ShellCommandResult(exitCode = 1, outputComplete = true),
-            ShellCommandResult(exitCode = 0, outputComplete = true, truncated = true)
+            ShellCommandResult(exitCode = 0, outputComplete = true, truncated = true),
+            ShellCommandResult("0missing-delimiter", exitCode = 0, outputComplete = true)
         )) {
-            val result = exchange(listOf(directoryRequest(path)), privileged = true, shell = { _, _ -> shellResult })
-            val text = result.toString(Charsets.UTF_8)
-            assertTrue("must fail or use the existing fallback policy", text.startsWith("NERR") || !text.contains(path))
+            val shell = fakeShell { _, _, _ -> result }
+            val response = exchange(listOf(directoryRequest(path)), shell).toString(Charsets.UTF_8)
+            assertTrue(response, response.startsWith("NERR") || !response.contains(path))
         }
     }
 
-    private suspend fun upload(target: File, result: ShellCommandResult, onShell: () -> Unit = {}): ByteArray {
-        val frames = listOf(byteArrayOf(2) + ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(3).array() +
+    @Test fun privilegedListingPreservesWhitespaceAndNewlinesInNames() = runBlocking {
+        val path = File(temporary.root, "privileged").path
+        val names = listOf(0 to "   ", 1 to "line\nbreak\r", 0 to ".hidden")
+        val output = names.joinToString("") { (type, name) -> "$type$name\u0000" }
+        val shell = fakeShell { command, _, _ ->
+            assertEquals("test-list $path", command)
+            ShellCommandResult(output, exitCode = 0, outputComplete = true)
+        }
+
+        val response = ByteBuffer.wrap(exchange(listOf(directoryRequest(path)), shell))
+        assertEquals("NZFN", ByteArray(4).also { response.get(it) }.toString(Charsets.UTF_8))
+        val directory = ByteArray(response.int).also { response.get(it) }.toString(Charsets.UTF_8)
+        assertEquals("$path/", directory)
+        for ((type, name) in names) {
+            assertEquals(type, response.get().toInt())
+            val bytes = ByteArray(response.get().toInt() and 0xff).also { response.get(it) }
+            assertEquals(name, bytes.toString(Charsets.UTF_8))
+        }
+        assertFalse(response.hasRemaining())
+    }
+
+    private suspend fun upload(target: File, result: ShellCommandResult, onShell: (File) -> Unit = {}): ByteArray {
+        val frames = listOf(byteArrayOf(2) + ByteBuffer.allocate(8).putLong(3).array() +
             target.path.toByteArray(), "new".toByteArray())
-        return exchange(frames, privileged = true, shell = { _, _ -> onShell(); result },
-            copy = { _, _ -> throw IOException("synthetic ordinary-copy denial") })
+        val shell = fakeShell { _, _, input -> onShell(requireNotNull(input)); result }
+        val writer = UploadTargetWriter(shell) { _, _ -> throw IOException("ordinary-copy denial") }
+        return exchange(frames, shell, writer)
+    }
+
+    private fun fakeShell(run: suspend (String, Long, File?) -> ShellCommandResult) = object : PrivilegedFileShell {
+        override fun isAuthorized() = true
+        override fun atomicCommitCommand() = "test-commit"
+        override fun canonicalTargetCommand() = "test-canonical"
+        override fun directoryListCommand(path: String) = "test-list $path"
+        override suspend fun run(command: String, timeoutMillis: Long, input: File?) = run(command, timeoutMillis, input)
+        override fun openFile(path: String): InputStream? = error("Unexpected download")
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private suspend fun exchange(
         frames: List<ByteArray>,
-        privileged: Boolean,
-        shell: suspend (String, Long) -> ShellCommandResult = { _, _ -> error("unexpected privileged command") },
-        copy: (File, File) -> Unit = { source, target -> source.copyTo(target, overwrite = true); Unit }
+        shell: PrivilegedFileShell = NoPrivilegedFileShell,
+        writer: UploadTargetWriter = hostUploadWriter(shell)
     ): ByteArray {
         val cache = temporary.newFolder()
         val output = mutableListOf<ByteArray>()
@@ -119,10 +143,10 @@ class FileManagerSaveAndDirectoryTest {
                 frames.forEach { send(IOStreamData.newBuilder().setData(ByteString.copyFrom(it)).build()) }
                 withTimeout(5_000) { complete.await() }
             } finally { reader.cancel() }
-        } }, null, { privileged }, shell, copy)
+        } }, shell = shell, uploads = writer)
         withTimeout(5_000) { manager.run() }
         assertEquals(2, output.size)
-        assertTrue("upload cache leaked", cache.listFiles().orEmpty().isEmpty())
+        assertTrue(cache.listFiles().orEmpty().isEmpty())
         return output[1]
     }
 
@@ -134,7 +158,7 @@ class FileManagerSaveAndDirectoryTest {
     }
     private fun assertEmptyDirectory(response: ByteArray, path: String) {
         assertEquals("NZFN", response.copyOfRange(0, 4).toString(Charsets.UTF_8))
-        val pathSize = ByteBuffer.wrap(response, 4, 4).order(ByteOrder.BIG_ENDIAN).int
+        val pathSize = ByteBuffer.wrap(response, 4, 4).int
         assertEquals(path.trimEnd('/') + "/", response.copyOfRange(8, 8 + pathSize).toString(Charsets.UTF_8))
         assertEquals(8 + pathSize, response.size)
     }

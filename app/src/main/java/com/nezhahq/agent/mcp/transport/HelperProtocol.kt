@@ -1,6 +1,7 @@
 package com.nezhahq.agent.mcp.transport
 
 import com.nezhahq.agent.core.mcp.McpLimits
+import com.nezhahq.agent.core.task.TaskTypes
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -14,11 +15,19 @@ import java.security.SecureRandom
 /** Internal protocol, independent of Dashboard JSON. A reader/writer has exactly one owner. */
 object HelperProtocol {
     const val VERSION = 2
+    const val SCOPED_READ_VERSION = 3
+    const val SCOPED_READ_ARGUMENT = "scoped-read-v3"
+    const val SCOPED_MUTATION_VERSION = 4
+    const val SCOPED_MUTATION_ARGUMENT = "scoped-mutation-v4"
     const val NONCE_BYTES = 32
     const val HELLO_BYTES = 4 + NONCE_BYTES + 4 * 4 + 8
     const val REQUEST_METADATA_BYTES = 8 + 8 + 4 + 4
     const val OUTPUT_CHUNK_BYTES = 8192
     private const val MAGIC = 0x4e5a4d48 // NZMH
+
+    /** This protocol carries a single request. It cannot authorize a later filesystem commit. */
+    fun supportsTask(type: Long): Boolean =
+        type == TaskTypes.EXEC || type == TaskTypes.FS_LIST || type == TaskTypes.FS_READ
 
     enum class Kind(val tag: Int, val minimum: Int, val maximum: Int) {
         HELLO(1, HELLO_BYTES, HELLO_BYTES),
@@ -27,7 +36,28 @@ object HelperProtocol {
         STDERR(4, 1, OUTPUT_CHUNK_BYTES),
         TRUNCATED(5, 1, 1),
         RESULT(6, 1, McpLimits.MAX_TASK_RESULT_BYTES),
-        UNAVAILABLE(7, 0, 0)
+        UNAVAILABLE(7, 0, 0),
+        READ_OPEN(8, 28, 28 + 2 * 4095),
+        READ_SIZE(9, 8, 8),
+        READ_DATA(10, 1, 64 * 1024),
+        READ_END(11, 0, 0),
+        READ_ERROR(12, 1, 1),
+        MUT_OPEN(13, 1, 8600),
+        MUT_READY(14, 0, 0),
+        MUT_DATA(15, 1, 64 * 1024),
+        MUT_FINISH(16, 0, 64),
+        MUT_GATE(17, 1, 1),
+        MUT_ALLOW(18, 0, 0),
+        MUT_APPLIED(19, 0, 0),
+        MUT_DONE(20, 4, 72),
+        MUT_ERROR(21, 5, 5),
+        MUT_STAGE(22, 20, 20),
+        MUT_STAGE_OK(23, 0, 0),
+        MUT_RECOVER(24, 1, 8600),
+        MUT_RECOVERED(25, 0, 0),
+        MUT_RECOVER_FAILED(26, 5, 5),
+        MUT_PIN(29, 104 + 28, 104 + 28 + 2 * 4095),
+        MUT_PIN_OK(30, 0, 0)
     }
 
     data class Header(val kind: Kind, val length: Int)
@@ -78,8 +108,8 @@ object HelperProtocol {
         val sessionId: Int,
         val startTimeTicks: Long = 0
     ) {
-        fun verified(expectedNonce: ByteArray, expectedUid: Int): Boolean =
-            version == VERSION && expectedUid >= 0 && uid == expectedUid && effectiveUid == expectedUid &&
+        fun verified(expectedNonce: ByteArray, expectedUid: Int, expectedVersion: Int = VERSION): Boolean =
+            version == expectedVersion && expectedUid >= 0 && uid == expectedUid && effectiveUid == expectedUid &&
                 pid > 1 && sessionId == pid && nonce.size == NONCE_BYTES &&
                 MessageDigest.isEqual(nonce, expectedNonce)
     }

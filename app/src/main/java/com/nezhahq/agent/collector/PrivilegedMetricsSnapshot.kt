@@ -19,7 +19,7 @@ internal data class PrivilegedMetricsSnapshot(
     val loadAverage: Triple<Double, Double, Double>?,
     val processCount: Long?,
     val connectionCounts: Pair<Long, Long>?,
-    val traffic: TrafficSnapshot?,
+    val traffic: TrafficCounters?,
     val batteryUevent: String? = null
 )
 

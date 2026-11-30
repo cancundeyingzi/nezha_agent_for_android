@@ -17,6 +17,7 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 object GeoIpCollector {
+    private const val MAX_TRACE_BYTES = 64L * 1024
     private const val MACOS_CHROME_UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -54,8 +55,12 @@ object GeoIpCollector {
      * GeoIpLookup bounds the whole endpoint sequence independently for each family. Cancellation
      * aborts the in-flight call and stops the loop, including during runtime teardown.
      */
-    private suspend fun fetchIp(family: IpFamily, client: OkHttpClient): FetchResult? {
-        for (endpoint in traceEndpoints) {
+    internal suspend fun fetchIp(
+        family: IpFamily,
+        client: OkHttpClient,
+        endpoints: List<String> = traceEndpoints
+    ): FetchResult? {
+        for (endpoint in endpoints) {
             currentCoroutineContext().ensureActive()
 
             val result = try {
@@ -85,7 +90,12 @@ object GeoIpCollector {
 
         return client.newCall(request).awaitResult { response ->
             if (!response.isSuccessful) return@awaitResult null
-            val trace = response.body?.string()?.let(::parseTraceBody) ?: return@awaitResult null
+            val body = response.body ?: return@awaitResult null
+            // OkHttp exposes the decompressed source even when its length is unknown.
+            if (body.contentLength() > MAX_TRACE_BYTES || body.source().request(MAX_TRACE_BYTES + 1)) {
+                return@awaitResult null
+            }
+            val trace = parseTraceBody(body.string())
             validateIpForFamily(trace.ip, family)?.let { ip -> FetchResult(ip, trace.countryCode) }
         }
     }

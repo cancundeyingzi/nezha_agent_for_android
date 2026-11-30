@@ -6,6 +6,7 @@ import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.task.RemoteCapabilityPolicy
 import com.nezhahq.agent.core.task.TaskTypes
 import com.nezhahq.agent.util.Logger
+import com.nezhahq.agent.util.TcpConnector
 import com.nezhahq.agent.util.awaitResultWithin
 import com.nezhahq.agent.util.readLimitedUtf8
 import kotlinx.coroutines.CancellationException
@@ -23,8 +24,6 @@ import org.json.JSONObject
 import proto.Nezha.Task
 import proto.Nezha.TaskResult
 import java.io.Closeable
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -60,18 +59,18 @@ internal class ProcessCompatibility(
     fun waitFor(process: Process, timeoutMillis: Long): ProcessWaitResult {
         require(timeoutMillis >= 0) { "timeoutMillis must not be negative" }
         val deadlineNanos = nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
-        return waitForUntil(process, deadlineNanos)
+        return waitForUntil(deadlineNanos, process::exitValue)
     }
 
     @Throws(InterruptedException::class)
-    fun waitForUntil(process: Process, deadlineNanos: Long): ProcessWaitResult {
+    fun waitForUntil(deadlineNanos: Long, exitValue: () -> Int): ProcessWaitResult {
         while (true) {
             if (hasReachedDeadline(nanoTime(), deadlineNanos)) {
                 return ProcessWaitResult.TimedOut
             }
 
             val exitCode = try {
-                process.exitValue()
+                exitValue()
             } catch (_: IllegalThreadStateException) {
                 null
             }
@@ -159,7 +158,7 @@ internal class ProcessExecutionOrchestrator(
     private val delayMillis: suspend (Long) -> Unit = { delay(it) }
 ) {
     suspend fun executeUntil(
-        process: Process,
+        process: CommandProcess,
         deadlineNanos: Long,
         maxOutputBytes: Int
     ): ProcessExecutionResult = coroutineScope {
@@ -167,7 +166,7 @@ internal class ProcessExecutionOrchestrator(
 
         fun claimAndTerminate(terminalState: ProcessExecutionState) {
             if (state.compareAndSet(ProcessExecutionState.Running, terminalState)) {
-                processCompatibility.terminate(process)
+                process.terminate()
             }
         }
 
@@ -187,11 +186,11 @@ internal class ProcessExecutionOrchestrator(
             val waitResult = runCancellableBlocking(
                 onCancellation = { claimAndTerminate(ProcessExecutionState.Cancelled) }
             ) { isActive ->
-                output = readLimitedUtf8(process.inputStream, maxOutputBytes)
-                if (!isActive()) {
-                    return@runCancellableBlocking ProcessWaitResult.TimedOut
+                output = readLimitedUtf8(process.openOutput(), maxOutputBytes)
+                processCompatibility.waitForUntil(deadlineNanos) {
+                    if (!isActive()) throw CancellationException("Process execution cancelled")
+                    process.exitValue()
                 }
-                processCompatibility.waitForUntil(process, deadlineNanos)
             }
 
             when (waitResult) {
@@ -219,12 +218,15 @@ internal class ProcessExecutionOrchestrator(
             claimAndTerminate(ProcessExecutionState.Cancelled)
             throw cancelled
         } catch (failure: Throwable) {
+            if (failure is Exception && state.get() === ProcessExecutionState.TimedOut) {
+                return@coroutineScope ProcessExecutionResult.TimedOut(output)
+            }
             claimAndTerminate(ProcessExecutionState.Failed)
             throw failure
         } finally {
             watchdog.cancel()
             if (state.get() is ProcessExecutionState.Exited) {
-                processCompatibility.closeStreams(process)
+                process.close()
             }
         }
     }
@@ -268,6 +270,7 @@ object TaskExecutor {
     /** 命令执行超时时间：2 小时（毫秒），对齐官方 Go Agent 的 time.Hour * 2 */
     private const val COMMAND_TIMEOUT_MS = 2L * 60 * 60 * 1000
     private const val MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
+    private const val MAX_PING_OUTPUT_BYTES = 16 * 1024
     private const val MAX_LOGGED_UNSUPPORTED_TYPES = 64
     private val loggedUnsupportedTypes = LinkedHashSet<Long>()
     private val processCompatibility by lazy {
@@ -302,9 +305,12 @@ object TaskExecutor {
      * @param capabilities locally granted remote task capabilities
      * @return TaskResult       包含延时、成功状态和数据的执行结果
      */
-    suspend fun executeTask(
+    internal suspend fun executeTask(
         task: Task,
-        capabilities: RemoteCapabilities
+        capabilities: RemoteCapabilities,
+        apk: String,
+        tcpConnector: TcpConnector = TcpConnector.shared,
+        commandTimeoutMillis: Long = COMMAND_TIMEOUT_MS
     ): TaskResult = withContext(Dispatchers.IO) {
         val resultBuilder = TaskResult.newBuilder()
             .setId(task.id)
@@ -328,17 +334,10 @@ object TaskExecutor {
                     // 防止 OkHttp 连接池泄漏（原 response.close() 在异常路径下不会执行）
                     monitoringClient.newCall(request).awaitResultWithin(MONITORING_CALL_TIMEOUT_MS) { response ->
                         val delay = (System.currentTimeMillis() - start).toFloat()
-
-                        // 提取 SSL 证书信息（仅 HTTPS 连接有 handshake）
-                        // 官方 Go Agent 格式：result.Data = c.Issuer.CommonName + "|" + c.NotAfter.String()
-                        var certData = ""
-                        response.handshake?.peerCertificates?.firstOrNull()?.let { cert ->
-                            if (cert is X509Certificate) {
-                                val issuerCN = extractCN(cert.issuerX500Principal.name) ?: cert.issuerX500Principal.name
-                                // 使用与 Go time.Time.String() 一致的格式输出
-                                certData = "$issuerCN|${cert.notAfter}"
-                            }
-                        }
+                        // 仅 HTTPS 连接有 handshake；明文探测上报空串
+                        val certData = (response.handshake?.peerCertificates?.firstOrNull() as? X509Certificate)
+                            ?.let(::tlsCertificateReport)
+                            .orEmpty()
 
                         resultBuilder.setDelay(delay)
                             .setSuccessful(response.isSuccessful)
@@ -356,10 +355,15 @@ object TaskExecutor {
                         // exitValue 轮询兼容 API 23；不调用 API 26 才提供的带超时 waitFor。
                         val waitResult = processCompatibility.waitFor(process, timeoutMillis = 10_000)
                         exitedNormally = waitResult is ProcessWaitResult.Exited
-                        val delay = (System.currentTimeMillis() - start).toFloat()
-                        resultBuilder.setDelay(delay).setSuccessful(
-                            waitResult is ProcessWaitResult.Exited && waitResult.exitCode == 0
-                        )
+                        val elapsed = (System.currentTimeMillis() - start).toFloat()
+                        val replied = waitResult is ProcessWaitResult.Exited && waitResult.exitCode == 0
+                        // 进程已退出，输出只有几百字节，此时读取不会阻塞。
+                        val roundTrip = if (replied) {
+                            parsePingRoundTripMillis(readLimitedUtf8(process.inputStream, MAX_PING_OUTPUT_BYTES))
+                        } else {
+                            null
+                        }
+                        resultBuilder.setDelay(roundTrip ?: elapsed).setSuccessful(replied)
                     } finally {
                         if (exitedNormally) {
                             processCompatibility.closeStreams(process)
@@ -376,24 +380,22 @@ object TaskExecutor {
                         is HostPort.Result.Invalid -> throw IllegalArgumentException(parsed.reason)
                     }
                     val start = System.currentTimeMillis()
-                    val socket = Socket()
                     try {
-                        socket.connect(InetSocketAddress(params.host, params.port), 5000)
-                        val delay = (System.currentTimeMillis() - start).toFloat()
-                        resultBuilder.setDelay(delay).setSuccessful(true)
+                        tcpConnector.connect(params.host, params.port, 5_000).use {
+                            val delay = (System.currentTimeMillis() - start).toFloat()
+                            resultBuilder.setDelay(delay).setSuccessful(true)
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (e: Exception) {
                         logTaskFailure(task.id, e)
                         resultBuilder.setDelay(0f).setSuccessful(false).setData(e.message ?: "TCP probe failed")
-                    } finally {
-                        socket.close()
                     }
                 }
 
                 // ── TaskType 4：远程命令执行（带超时保护）─────────────────────
                 TaskTypes.COMMAND -> {
-                    executeCommand(task.data, resultBuilder)
+                    reportCommandResult(resultBuilder) { runCommand(apk, task.data, commandTimeoutMillis) }
                 }
 
                 TaskTypes.KEEPALIVE -> {
@@ -443,86 +445,36 @@ object TaskExecutor {
     // 命令执行（带超时 + 进程销毁）
     // ──────────────────────────────────────────────────────────────────────────
 
-    /**
-     * 执行 Shell 命令，带 2 小时超时保护。
-     *
-     * ## 对齐官方 Go Agent 的安全机制
-     * - 官方使用 `processgroup.NewProcessExitGroup()` + `time.NewTimer(time.Hour * 2)`
-     * - Android 端使用 2 小时看门狗，并按系统版本选择兼容的进程终止方式
-     * - 合并 stderr 到 stdout（`redirectErrorStream(true)`），与 Go Agent 行为一致
-     *
-     * ## 超时处理
-     * API 26+ 超时后强制终止进程；API 23-25 只能调用 `destroy()`。
-     * 注意：Android 普通权限下无法使用进程组 kill，仅能销毁直接子进程。
-     * 若命令 fork 了孙进程，孙进程可能成为孤儿进程（这是 Android 沙箱的固有限制）。
-     *
-     * @param command        要执行的 Shell 命令字符串
-     * @param resultBuilder  TaskResult 构建器，用于设置执行结果
-     */
-    private suspend fun executeCommand(command: String, resultBuilder: TaskResult.Builder) {
-        val startTime = System.currentTimeMillis()
-        // 合并 stderr 到 stdout，避免 stderr 缓冲区满导致的死锁
-        val process = ProcessBuilder("sh", "-c", command)
-            .redirectErrorStream(true)
-            .start()
-        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(COMMAND_TIMEOUT_MS)
+    private suspend fun runCommand(apk: String, command: String, timeoutMillis: Long): ProcessExecutionResult {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        return processOrchestrator.executeUntil(startLegacyCommand(apk, command), deadline, MAX_COMMAND_OUTPUT_BYTES)
+    }
 
-        try {
-            when (
-                val execution = processOrchestrator.executeUntil(
-                    process = process,
-                    deadlineNanos = deadlineNanos,
-                    maxOutputBytes = MAX_COMMAND_OUTPUT_BYTES
-                )
-            ) {
-                is ProcessExecutionResult.Exited -> resultBuilder
-                    .setData(execution.output)
-                    .setDelay((System.currentTimeMillis() - startTime).toFloat())
-                    .setSuccessful(execution.exitCode == 0)
-
-                is ProcessExecutionResult.TimedOut -> {
-                    val elapsed = (System.currentTimeMillis() - startTime) / 1000
-                    // The task id, not the command: dashboard-supplied commands routinely carry
-                    // credentials, and the in-app log view and logcat are both readable.
-                    Logger.i(
-                        "TaskExecutor: 命令执行超时（${elapsed}s），已终止 (TaskID=${resultBuilder.id})"
-                    )
-                    resultBuilder
-                        .setData("Command execution timed out after ${elapsed}s.\n${execution.output}")
-                        .setDelay((System.currentTimeMillis() - startTime).toFloat())
-                        .setSuccessful(false)
-                }
-            }
+    internal suspend fun reportCommandResult(
+        builder: TaskResult.Builder,
+        nanoTime: () -> Long = System::nanoTime,
+        run: suspend () -> ProcessExecutionResult
+    ) {
+        val started = nanoTime()
+        val execution = try {
+            run()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            logTaskFailure(resultBuilder.id, e)
-            val delay = (System.currentTimeMillis() - startTime).toFloat()
-            resultBuilder.setData(e.message ?: "Unknown error").setDelay(delay).setSuccessful(false)
+            logTaskFailure(builder.id, e)
+            builder.setData(e.message ?: "Unknown error").setSuccessful(false)
+            return
+        } finally {
+            builder.delay = ((nanoTime() - started) / 1_000_000_000.0).toFloat()
         }
-    }
-
-    // ──────────────────────────────────────────────────────────────────────────
-    // 基础工具方法
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /**
-     * 从 X.500 Distinguished Name 中提取 CN（Common Name）字段。
-     *
-     * X.500 DN 格式示例：`CN=DigiCert Global Root G2, OU=www.digicert.com, O=DigiCert Inc, C=US`
-     * 提取后返回 `"DigiCert Global Root G2"`。
-     *
-     * @param dn X.500 格式的 Distinguished Name 字符串
-     * @return CN 字段值，未找到返回 null
-     */
-    private fun extractCN(dn: String): String? {
-        // 简单解析 X.500 DN 中的 CN= 字段
-        // 格式：CN=xxx, OU=yyy, O=zzz 或 CN=xxx,OU=yyy
-        return dn.split(",")
-            .map { it.trim() }
-            .firstOrNull { it.startsWith("CN=", ignoreCase = true) }
-            ?.substringAfter("=")
-            ?.trim()
+        when (execution) {
+            is ProcessExecutionResult.Exited -> builder.setData(execution.output).setSuccessful(execution.exitCode == 0)
+            is ProcessExecutionResult.TimedOut -> {
+                val seconds = builder.delay.toLong()
+                Logger.i("TaskExecutor: 命令执行超时（${seconds}s），已终止 (TaskID=${builder.id})")
+                builder.setData("Command execution timed out after ${seconds}s.\n${execution.output}").setSuccessful(false)
+            }
+        }
     }
 
     // ──────────────────────────────────────────────────────────────────────────

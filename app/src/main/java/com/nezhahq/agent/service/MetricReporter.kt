@@ -34,11 +34,13 @@ internal class MetricReporter(
     private val stateReceiptTimeoutMillis: Long = DashboardSessionWatchdog.STATE_RECEIPT_TIMEOUT_MS,
     private val handshakeTimeoutMillis: Long = DashboardSessionWatchdog.HANDSHAKE_TIMEOUT_MS,
     private val geoIpFetchTimeoutMillis: Long = 10_000,
-    private val geoIpRetryDelayMillis: Long = 30_000
+    private val geoIpRetryDelayMillis: Long = 30_000,
+    private val awaitGpuName: (suspend () -> String)? = null
 ) {
     private val geoIpReportJob = AtomicReference<Job?>(null)
 
     suspend fun reportInitial(
+        sessionScope: CoroutineScope,
         reportHost: suspend (Host) -> Unit
     ) {
         val host = collectHost()
@@ -47,6 +49,20 @@ internal class MetricReporter(
         }
         // Optional metadata must never hold up the state/task streams or reset their connection.
         requestGeoIpReport()
+        if (host.gpuCount == 0 && awaitGpuName != null) {
+            sessionScope.launch {
+                try {
+                    val name = awaitGpuName.invoke()
+                    DashboardSessionWatchdog.callWithin(handshakeTimeoutMillis, "ReportSystemInfo2 (GPU)") {
+                        reportHost(host.toBuilder().addGpu(name).build())
+                    }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (exception: Exception) {
+                    Logger.e("GPU 型号补报失败，下次握手时将复用缓存", exception)
+                }
+            }
+        }
     }
 
     suspend fun reportState(

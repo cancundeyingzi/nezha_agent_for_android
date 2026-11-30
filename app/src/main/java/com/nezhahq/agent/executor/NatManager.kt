@@ -1,6 +1,7 @@
 package com.nezhahq.agent.executor
 
 import com.nezhahq.agent.util.Logger
+import com.nezhahq.agent.util.TcpConnector
 import com.google.protobuf.ByteString
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -10,11 +11,8 @@ import proto.Nezha
 import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /**
  * NAT 内网穿透管理器（符合 Nezha V1 协议）。
@@ -25,11 +23,15 @@ import kotlin.coroutines.resumeWithException
  * - 连接保护：本地目标连接支持协程取消并设置绝对超时。
  * - IPv6 容错：解析目标 Host 时增加对 IPv6 安全括号[] 的去除兼容。
  */
-class NatManager(
+class NatManager internal constructor(
     private val stub: NezhaServiceCoroutineStub,
     private val streamId: String,
-    private val host: String
+    private val host: String,
+    private val tcpConnector: TcpConnector
 ) {
+    constructor(stub: NezhaServiceCoroutineStub, streamId: String, host: String) :
+        this(stub, streamId, host, TcpConnector.shared)
+
     private companion object {
         const val CONNECT_TIMEOUT_MS = 10_000
         const val INPUT_BUFFER_CAPACITY = 8
@@ -102,15 +104,15 @@ class NatManager(
 
     private suspend fun connectToTarget() {
         val (targetHost, targetPort) = parseHostPort(host)
-        val candidate = Socket()
-        socket = candidate
-
         try {
+            val candidate = tcpConnector.connect(targetHost, targetPort, CONNECT_TIMEOUT_MS.toLong())
+            socket = candidate
+            // close() can win while connect's result is being handed to this session.
+            if (closed.get()) {
+                candidate.close()
+                throw CancellationException("NAT session is closed")
+            }
             withContext(Dispatchers.IO) {
-                connectCancellable(
-                    candidate,
-                    InetSocketAddress(targetHost, targetPort)
-                )
                 currentCoroutineContext().ensureActive()
                 socketInput = candidate.getInputStream()
                 socketOutput = candidate.getOutputStream()
@@ -118,29 +120,6 @@ class NatManager(
         } catch (e: Exception) {
             close()
             throw e
-        }
-    }
-
-    private suspend fun connectCancellable(
-        candidate: Socket,
-        address: InetSocketAddress
-    ) = suspendCancellableCoroutine<Unit> { continuation ->
-        continuation.invokeOnCancellation {
-            try {
-                candidate.close()
-            } catch (_: Exception) {
-            }
-        }
-
-        try {
-            candidate.connect(address, CONNECT_TIMEOUT_MS)
-            if (continuation.isActive) {
-                continuation.resume(Unit)
-            } else {
-                candidate.close()
-            }
-        } catch (e: Exception) {
-            if (continuation.isActive) continuation.resumeWithException(e)
         }
     }
 

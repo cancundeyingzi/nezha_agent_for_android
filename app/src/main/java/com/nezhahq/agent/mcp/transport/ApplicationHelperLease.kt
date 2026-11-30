@@ -28,7 +28,8 @@ internal class ApplicationHelperLease private constructor(
     override val expectedUid: Int,
     private val control: ApplicationProcessControl,
     private val cleanupTicket: HelperProcessCleanup.Ticket,
-    private val exitProof: ApplicationProcessExitProof
+    private val exitProof: ApplicationProcessExitProof,
+    private val groupExited: ((ApplicationProcessIdentity) -> Boolean)?
 ) : HelperProcessLease {
     override val backend = HelperBackend.APPLICATION
     override val stdout get() = process.inputStream
@@ -39,13 +40,19 @@ internal class ApplicationHelperLease private constructor(
     private var closed = false
     internal val cleanupComplete: Boolean get() = cleanupTicket.released
 
+    fun pollCleanup(): Boolean {
+        if (!cleanupComplete) cleanupTicket.retryRetained()
+        return cleanupComplete
+    }
+
     override fun acceptIdentity(hello: HelperProtocol.Hello) {
         if (hello.uid != expectedUid || hello.effectiveUid != expectedUid || hello.pid <= 1 || hello.sessionId != hello.pid) {
             throw rejectedIdentity()
         }
         synchronized(lock) { if (closed || identity != null) throw rejectedIdentity() }
         val observed = runCatching { control.identity(hello.pid) }.getOrNull()
-        if (!running() || observed?.matches(expectedUid, hello.pid) != true) throw rejectedIdentity()
+        if (!running() || observed?.matches(expectedUid, hello.pid) != true ||
+            (hello.startTimeTicks != 0L && observed.stat.startTimeTicks != hello.startTimeTicks)) throw rejectedIdentity()
         synchronized(lock) {
             // close may already have destroyed the pre-request helper while /proc was read.
             // No command is sent until acceptance returns, so a late registration must only fail.
@@ -80,7 +87,9 @@ internal class ApplicationHelperLease private constructor(
             // Process pipes may flush or wait for a concurrent REQUEST writer's monitor. Never
             // perform that work on the cancelled coroutine. The pre-launch ticket bounds native
             // resource bundles until their pipes close and the original Process proves exit.
-            scheduleCleanup(process, cleanupTicket, exitProof) {
+            scheduleCleanup(process, cleanupTicket, exitProof, groupGone = {
+                registered == null || groupExited?.invoke(registered) != false
+            }) {
                 if (registered == null) runCatching { exitProof.destroyUnaccepted() }
             }
         }
@@ -104,6 +113,7 @@ internal class ApplicationHelperLease private constructor(
             control: ApplicationProcessControl,
             cleanup: HelperProcessCleanup = HelperProcessResources.cleanup,
             owner: HelperLifecycleOwner? = null,
+            groupExited: ((ApplicationProcessIdentity) -> Boolean)? = null,
             launch: () -> Process
         ): ApplicationHelperLease {
             val ticket = cleanup.tryAcquire(owner) ?: throw HelperFailure(McpBusinessError(
@@ -115,7 +125,7 @@ internal class ApplicationHelperLease private constructor(
                 val exitFactory = control.prepareExitProof(expectedUid)
                 process = launch()
                 exitProof = exitFactory.capture(process)
-                return ApplicationHelperLease(process, expectedUid, control, ticket, exitProof)
+                return ApplicationHelperLease(process, expectedUid, control, ticket, exitProof, groupExited)
             } catch (failure: Throwable) {
                 val started = process
                 if (started == null) ticket.releaseUnused() else {
@@ -130,6 +140,7 @@ internal class ApplicationHelperLease private constructor(
 
         private fun scheduleCleanup(
             process: Process, ticket: HelperProcessCleanup.Ticket, exitProof: ApplicationProcessExitProof,
+            groupGone: () -> Boolean = { true },
             beforeClose: () -> Unit
         ) {
             var closeCapturedPipes: (() -> Boolean)? = null
@@ -149,16 +160,16 @@ internal class ApplicationHelperLease private constructor(
                 val pipesClosed = closeCapturedPipes!!.invoke()
                 // Sending SIGKILL or control EOF is not proof of exit. exitValue is nonblocking
                 // on API 23 and stays bound to this Process even if its old numeric PID is reused.
-                val exited = awaitExit(exitProof)
+                val exited = awaitExit(exitProof, groupGone)
                 pipesClosed && exited
             }
         }
 
-        private fun awaitExit(exitProof: ApplicationProcessExitProof): Boolean {
+        private fun awaitExit(exitProof: ApplicationProcessExitProof, groupGone: () -> Boolean): Boolean {
             val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLEANUP_EXIT_WAIT_MS)
             while (!Thread.currentThread().isInterrupted) {
                 try {
-                    if (exitProof.confirmExited()) return true
+                    if (exitProof.confirmExited() && groupGone()) return true
                 } catch (_: IllegalThreadStateException) {
                     // The native reaper may publish an otherwise completed kill shortly later.
                 } catch (_: Exception) {

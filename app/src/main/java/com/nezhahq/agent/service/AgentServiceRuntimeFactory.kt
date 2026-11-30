@@ -1,6 +1,7 @@
 package com.nezhahq.agent.service
 
 import android.content.Context
+import com.nezhahq.agent.appContainer
 import com.nezhahq.agent.core.model.AgentConfig
 import com.nezhahq.agent.grpc.ConnectionStateHolder
 import com.nezhahq.agent.grpc.ManagedGrpcConnection
@@ -22,6 +23,7 @@ internal class AndroidAgentServiceRuntimeFactory(private val context: Context) :
             connectionState.updateState(state)
             statusSink(message)
         },
-        grpcConnection = ManagedGrpcConnection(config, connectionState::updateState)
+        grpcConnection = ManagedGrpcConnection(config, connectionState::updateState),
+        liveCapabilities = context.appContainer.liveRemoteCapabilities
     )
 }

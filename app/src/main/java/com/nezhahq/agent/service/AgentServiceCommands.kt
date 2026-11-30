@@ -58,20 +58,6 @@ internal enum class ConfigApplyMode {
         if (this == RELOAD || other == RELOAD) RELOAD else CAPABILITIES_ONLY
 }
 
-/** Collapses requests arriving during a transition into the single strongest mode. */
-internal class PendingApplyMode {
-    private val lock = Any()
-    private var mode: ConfigApplyMode? = null
-
-    fun record(requested: ConfigApplyMode) = synchronized(lock) {
-        mode = mode?.merge(requested) ?: requested
-    }
-
-    fun take(): ConfigApplyMode? = synchronized(lock) {
-        mode.also { mode = null }
-    }
-}
-
 internal sealed interface ConfigLoadOutcome {
     data class Ready(val config: AgentConfig) : ConfigLoadOutcome
     data class Failed(val error: Throwable) : ConfigLoadOutcome
@@ -99,9 +85,9 @@ internal class AgentConfigCommandProcessor(
     private val stopForUnusableConfiguration: () -> Unit = {}
 ) {
     private val requests = Channel<Unit>(Channel.CONFLATED)
-    private val pendingMode = PendingApplyMode()
     private val closed = AtomicBoolean()
     private val retryLock = Any()
+    private var pendingMode: ConfigApplyMode? = null
     private var retryJob: Job? = null
     private var generation = 0L
     private var pendingRetry: Long? = null
@@ -155,13 +141,13 @@ internal class AgentConfigCommandProcessor(
         synchronized(retryLock) {
             if (closed.get()) return
             // Recorded before the wake-up so the worker always finds a mode waiting for it.
-            pendingMode.record(mode)
+            pendingMode = pendingMode?.merge(mode) ?: mode
             requests.trySend(Unit)
         }
     }
 
     private fun takeRequest(): ApplyRequest? = synchronized(retryLock) {
-        val explicit = pendingMode.take()
+        val explicit = pendingMode.also { pendingMode = null }
         val retry = pendingRetry.also { pendingRetry = null }
         val mode = if (retry == generation) ConfigApplyMode.RELOAD else explicit
         mode?.let { ApplyRequest(it, generation) }

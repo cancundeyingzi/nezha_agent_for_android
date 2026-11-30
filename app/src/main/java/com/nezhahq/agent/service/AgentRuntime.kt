@@ -1,38 +1,54 @@
 package com.nezhahq.agent.service
 
 import android.content.Context
+import android.os.SystemClock
 import com.nezhahq.agent.collector.GeoIpCollector
 import com.nezhahq.agent.collector.GpuCollector
+import com.nezhahq.agent.collector.GpuUsageSampler
 import com.nezhahq.agent.collector.SystemInfoCollector
 import com.nezhahq.agent.collector.SystemStateCollector
 import com.nezhahq.agent.core.mcp.McpPolicy
-import com.nezhahq.agent.core.mcp.McpProtocolVersion
 import com.nezhahq.agent.core.mcp.McpTaskFamily
 import com.nezhahq.agent.core.model.AgentConfig
 import com.nezhahq.agent.core.model.RemoteCapabilities
+import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.executor.FileManager
 import com.nezhahq.agent.executor.NatManager
 import com.nezhahq.agent.executor.TerminalManager
+import com.nezhahq.agent.executor.TerminalSessionOwner
+import com.nezhahq.agent.executor.TaskExecutor
 import com.nezhahq.agent.grpc.GrpcConnection
 import com.nezhahq.agent.grpc.GrpcConnectionState
 import com.nezhahq.agent.mcp.McpSession
 import com.nezhahq.agent.mcp.McpTaskBackend
+import com.nezhahq.agent.mcp.transfer.TransferSession
+import com.nezhahq.agent.mcp.transfer.ScopedTransferDownload
+import com.nezhahq.agent.mcp.workspace.R2WorkspaceAccess
+import com.nezhahq.agent.mcp.workspace.WorkspaceFailure
+import com.nezhahq.agent.mcp.workspace.WorkspaceFiles
+import com.nezhahq.agent.mcp.workspace.WorkspaceMutationBackend
+import com.nezhahq.agent.grpc.GrpcTransportMode
+import com.nezhahq.agent.util.privateMcpWorkspace
 import com.nezhahq.agent.mcp.exec.McpExecBackend
 import com.nezhahq.agent.mcp.fs.McpFsBackend
 import com.nezhahq.agent.mcp.privileged.McpHelperLaunchers
+import com.nezhahq.agent.mcp.privileged.PrivilegedWorkspaceDownload
+import com.nezhahq.agent.mcp.privileged.PrivilegedWorkspaceMutations
 import com.nezhahq.agent.mcp.transport.HelperLifecycleOwner
 import com.nezhahq.agent.mcp.transport.McpHelperTransport
 import com.nezhahq.agent.service.keepalive.KeepAliveController
 import com.nezhahq.agent.util.Logger
+import com.nezhahq.agent.util.DashboardSessionWatchdog
 import com.nezhahq.agent.util.RootShell
-import kotlinx.coroutines.CancellationException
+import com.nezhahq.agent.util.TcpConnector
+import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import proto.Nezha.GeoIP
@@ -45,7 +61,7 @@ internal fun interface RuntimeKeepAliveFactory {
 internal class AgentRuntime(
     context: Context,
     private val config: AgentConfig,
-    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     statusSink: (GrpcConnectionState, String) -> Unit,
     // The composition point must wire observable state; a silent default would hide an idle runtime.
@@ -53,7 +69,11 @@ internal class AgentRuntime(
     private val networkRegistrar: RuntimeNetworkRegistrar =
         AndroidRuntimeNetworkRegistrar(context.applicationContext),
     keepAliveFactory: RuntimeKeepAliveFactory = RuntimeKeepAliveFactory(KeepAliveController::create),
-    fetchGeoIp: suspend () -> GeoIP? = GeoIpCollector::fetchGeoIP
+    fetchGeoIp: suspend () -> GeoIP? = GeoIpCollector::fetchGeoIP,
+    private val prepareUploads: suspend (File) -> Unit = ::cleanupStaleUploads,
+    tcpConnector: TcpConnector = TcpConnector.shared,
+    private val liveCapabilities: LiveRemoteCapabilities? = null,
+    private val gpuCollector: GpuCollector = GpuCollector()
 ) : AgentRuntimeHandle {
     private val appContext = context.applicationContext
     private val lifecycleLock = Any()
@@ -64,20 +84,24 @@ internal class AgentRuntime(
     private val scope = CoroutineScope(ioDispatcher + supervisor + exceptionHandler)
     private val keepAliveController = keepAliveFactory.create(appContext, scope)
     private val helperLifecycle = HelperLifecycleOwner()
-    private val gpuCollector = GpuCollector()
-    private val stateCollector = SystemStateCollector(appContext, gpuCollector, ioDispatcher)
+    private val terminalSessions = TerminalSessionOwner()
+    private val gpuUsageSampler = GpuUsageSampler(
+        gpuCollector::getGpuUsages, SystemClock::elapsedRealtime, DashboardSessionWatchdog.STATE_REPORT_INTERVAL_MS
+    )
+    private val stateCollector = SystemStateCollector(appContext, gpuCollector, ioDispatcher, gpuUsageSampler::recent)
     private val metricReporter = MetricReporter(
         runtimeScope = scope,
         collectHost = {
             SystemInfoCollector.getHostInfo(
                 context = appContext,
-                appVersion = McpProtocolVersion.hostVersion(runtimeAppVersionName(appContext)),
+                appVersion = runtimeAppVersionName(appContext),
                 gpuCollector = gpuCollector,
                 isRootMode = RootShell.isAuthorized()
             )
         },
         collectState = { stateCollector.getState(RootShell.isAuthorized()) },
         fetchGeoIp = fetchGeoIp,
+        awaitGpuName = gpuCollector.hardwareInfo::awaitName,
         currentGeoIpReporter = {
             val stub = grpcConnection.stub
             if (stub == null) null else { geoIp -> stub.reportGeoIP(geoIp); Unit }
@@ -85,32 +109,68 @@ internal class AgentRuntime(
     )
     // The false branch stays lazy: constructing an ordinary runtime never discovers su/Shizuku.
     private val mcpLauncher = McpHelperLaunchers.select(appContext, config.rootMode, helperLifecycle)
+    private val privilegedRead: ScopedTransferDownload? = if (config.rootMode)
+        PrivilegedWorkspaceDownload(mcpLauncher, helperLifecycle)::transfer else null
     private val mcpExec = McpExecBackend(mcpLauncher, McpHelperTransport(helperLifecycle))
     private val mcpFs = McpFsBackend(mcpLauncher, McpHelperTransport(helperLifecycle))
+    private val privilegedMutations = if (config.rootMode) PrivilegedWorkspaceMutations(mcpLauncher, helperLifecycle) else null
+    private val mutations = WorkspaceMutationBackend(::bindWorkspace, privilegedMutations)
     private val mcpBackend = McpTaskBackend { task, snapshot, reserveResult ->
         when (McpPolicy.family(task.type)) {
             McpTaskFamily.EXEC -> mcpExec.execute(task, snapshot, reserveResult = reserveResult)
             else -> mcpFs.execute(task, snapshot, reserveResult = reserveResult)
         }
     }
-    private val taskDispatcher = TaskDispatcher(config.remoteCapabilities, { streamScope, capabilities ->
-        McpSession(streamScope, capabilities, mcpBackend)
+    private val taskDispatcher: TaskDispatcher = TaskDispatcher(config.remoteCapabilities, { streamScope, capabilities ->
+        McpSession(streamScope, capabilities, mcpBackend, mutations = mutations)
+    }, executeShortTask = { task, capabilities ->
+        TaskExecutor.executeTask(task, capabilities, appContext.applicationInfo.sourceDir, tcpConnector)
+    }, liveCapabilities = liveCapabilities, reportConfig = { task, grants ->
+        val activeConfig = config.takeIf {
+            supervisor.isActive && liveCapabilities?.storageStatus()?.isUsable != false &&
+                synchronized(lifecycleLock) { state == LifecycleState.RUNNING }
+        }
+        RemoteConfigQuery.report(task, activeConfig, grants, grpcConnection.transportMode == GrpcTransportMode.TLS)
     })
+
+    private fun bindWorkspace(required: RemoteCapability, grants: RemoteCapabilities): R2WorkspaceAccess {
+        val directory = grants.mcpWorkDirectory
+        val epoch = liveCapabilities?.workspaceEpoch(required)
+        fun validate(now: RemoteCapabilities) {
+            if (directory.isEmpty() || directory != now.mcpWorkDirectory || !now.isEnabled(required) ||
+                epoch != liveCapabilities?.workspaceEpoch(required) || !supervisor.isActive)
+                throw WorkspaceFailure("permission_denied")
+        }
+        val check = { validate(taskDispatcher.capabilities()) }
+        check()
+        val authorize: (() -> Unit) -> Unit = { action ->
+            if (liveCapabilities != null) liveCapabilities.claim(taskDispatcher.capabilities(), ::validate, action)
+            else { check(); action() }
+        }
+        val files = WorkspaceFiles(File(directory), privateMcpWorkspace(appContext), authorize)
+        return R2WorkspaceAccess(files, check, authorize)
+    }
     private val connectionSupervisor = ConnectionSupervisor(
         connection = grpcConnection,
         statusSink = statusSink,
         reportInitial = { stub ->
             metricReporter.reportInitial(
+                sessionScope = this,
                 reportHost = { stub.reportSystemInfo2(it) }
             )
         },
         reportState = { stub, onReceipt -> metricReporter.reportState({ stub.reportSystemState(it) }, onReceipt) },
         dispatchTasks = { stub ->
-            taskDispatcher.run({ stub.requestTask(it) }) { sessionScope, results ->
+            taskDispatcher.run({ stub.requestTask(it) }, createTransfers = { registration ->
+                TransferSession(registration, { stub.withMaxInboundMessageSize(1024 * 1024 + 8).iOStream(it) },
+                    bind = { upload -> bindWorkspace(if (upload) RemoteCapability.MCP_WRITE else RemoteCapability.FILE_MANAGER,
+                        taskDispatcher.capabilities()) },
+                    privilegedDownload = privilegedRead, privilegedMutations = privilegedMutations)
+            }) { sessionScope, results ->
                 StreamSessionManager(sessionScope, results, runSession = { request ->
                     when (request) {
-                        is StreamTaskRequest.Terminal -> TerminalManager(appContext, stub, request.streamId).run()
-                        is StreamTaskRequest.Nat -> NatManager(stub, request.streamId, request.host).run()
+                        is StreamTaskRequest.Terminal -> TerminalManager(appContext, stub, request.streamId, terminalSessions).run()
+                        is StreamTaskRequest.Nat -> NatManager(stub, request.streamId, request.host, tcpConnector).run()
                         is StreamTaskRequest.FileManager -> FileManager(appContext, stub, request.streamId).run()
                     }
                 })
@@ -120,28 +180,20 @@ internal class AgentRuntime(
 
     private var state = LifecycleState.NEW
 
-    /**
-     * Handles for the two long-lived jobs [start] launches.
-     *
-     * `@Volatile` rather than [lifecycleLock]: they are cleared inside the shutdown coordinator's
-     * suspending teardown step, and holding a blocking monitor across `supervisor.cancelAndJoin()`
-     * would trade a memory-visibility question for a real deadlock risk. Cancellation itself never
-     * goes through these fields — `supervisor` owns both jobs — so publication is all they need.
-     */
-    @Volatile
-    private var connectionJob: Job? = null
-
-    @Volatile
-    private var cleanupJob: Job? = null
-
     private var networkRegistration: RuntimeNetworkRegistration? = null
     private val shutdownCoordinator = RuntimeShutdownCoordinator(
         cancelAndJoinWork = {
             helperLifecycle.beginShutdown()
-            supervisor.cancelAndJoin()
-            helperLifecycle.close()
-            connectionJob = null
-            cleanupJob = null
+            terminalSessions.beginShutdown()
+            supervisor.cancel()
+            val failures = mutableListOf<Throwable>()
+            try { terminalSessions.close() } catch (failure: Throwable) { failures += failure }
+            try { helperLifecycle.close() } catch (failure: Throwable) { failures += failure }
+            failures.firstOrNull()?.let { first ->
+                failures.drop(1).filter { it !== first }.forEach(first::addSuppressed)
+                throw first
+            }
+            supervisor.join()
         },
         closeNetwork = {
             networkRegistration?.close()
@@ -168,13 +220,24 @@ internal class AgentRuntime(
 
         // Privileged authorization is applied by AgentRuntimeController before this runs, so that
         // acquiring and releasing it stay in one place rather than split across two classes.
+        // The previous runtime is fully stopped by that controller. Finish removing its upload
+        // residue before a new connection can deliver tasks that create identically named caches.
+        withContext(ioDispatcher) {
+            prepareUploads(appContext.cacheDir)
+            val directory = privateMcpWorkspace(appContext)
+            if (File(directory.parentFile, ".nezha-mcp-stage-registry").exists()) {
+                try { WorkspaceFiles(directory, directory).recoverStaging() }
+                catch (failure: WorkspaceFailure) { Logger.e("MCP 暂存记录仍待清理") }
+            }
+            currentCoroutineContext().ensureActive()
+        }
         grpcConnection.connect()
         withContext(mainDispatcher) {
             keepAliveController.reconfigure(config.keepAlive)
         }
-        cleanupJob = scope.launch { cleanupStaleUploads() }
         networkRegistration = networkRegistrar.register(metricReporter::onNetworkAvailable)
-        connectionJob = scope.launch { connectionSupervisor.run() }
+        scope.launch { gpuUsageSampler.run(RootShell::isAuthorized) }
+        scope.launch { connectionSupervisor.run() }
         synchronized(lifecycleLock) { state = LifecycleState.RUNNING }
     }
 
@@ -202,21 +265,6 @@ internal class AgentRuntime(
 
         shutdownCoordinator.close()
         synchronized(lifecycleLock) { state = LifecycleState.STOPPED }
-    }
-
-    private suspend fun cleanupStaleUploads() {
-        try {
-            appContext.cacheDir.listFiles { file ->
-                file.name.startsWith("nezha_upload_") && file.name.endsWith(".tmp")
-            }?.forEach { staleFile ->
-                Logger.i("AgentRuntime: 清理残留临时文件")
-                staleFile.delete()
-            }
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (exception: Exception) {
-            Logger.e("AgentRuntime: 清理残留上传临时文件失败", exception)
-        }
     }
 
     private enum class LifecycleState {

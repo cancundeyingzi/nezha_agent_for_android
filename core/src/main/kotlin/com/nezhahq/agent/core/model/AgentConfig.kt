@@ -46,17 +46,41 @@ data class KeepAliveSettings(
 data class RemoteCapabilities(
     val shellEnabled: Boolean = false,
     val fileManagerEnabled: Boolean = false,
-    val natEnabled: Boolean = false
+    val natEnabled: Boolean = false,
+    val mcpWriteEnabled: Boolean = false,
+    val mcpDeleteEnabled: Boolean = false,
+    val mcpRecursiveDeleteEnabled: Boolean = false,
+    val configQueryEnabled: Boolean = false,
+    val mcpWorkDirectory: String = ""
 ) {
+    /** Stored switches are independent. File mutations also require their parent grants. */
     fun isEnabled(capability: RemoteCapability): Boolean = when (capability) {
         RemoteCapability.SHELL -> shellEnabled
         RemoteCapability.FILE_MANAGER -> fileManagerEnabled
         RemoteCapability.NAT -> natEnabled
+        RemoteCapability.MCP_WRITE -> fileManagerEnabled && mcpWriteEnabled && mcpWorkDirectory.isNotEmpty()
+        RemoteCapability.MCP_DELETE -> fileManagerEnabled && mcpDeleteEnabled && mcpWorkDirectory.isNotEmpty()
+        RemoteCapability.MCP_RECURSIVE_DELETE -> isEnabled(RemoteCapability.MCP_DELETE) && mcpRecursiveDeleteEnabled
+        RemoteCapability.CONFIG_QUERY -> configQueryEnabled
+    }
+
+    fun withCapability(capability: RemoteCapability, enabled: Boolean): RemoteCapabilities = when (capability) {
+        RemoteCapability.SHELL -> copy(shellEnabled = enabled)
+        RemoteCapability.FILE_MANAGER -> copy(fileManagerEnabled = enabled)
+        RemoteCapability.NAT -> copy(natEnabled = enabled)
+        RemoteCapability.MCP_WRITE -> copy(mcpWriteEnabled = enabled)
+        RemoteCapability.MCP_DELETE -> copy(mcpDeleteEnabled = enabled)
+        RemoteCapability.MCP_RECURSIVE_DELETE -> copy(mcpRecursiveDeleteEnabled = enabled)
+        RemoteCapability.CONFIG_QUERY -> copy(configQueryEnabled = enabled)
     }
 }
 
-enum class RemoteCapability {
-    SHELL,
-    FILE_MANAGER,
-    NAT
+enum class RemoteCapability(val denialMessage: String) {
+    SHELL("Remote shell execution is disabled on Android Agent."),
+    FILE_MANAGER("Remote file manager is disabled on Android Agent."),
+    NAT("Remote NAT is disabled on Android Agent."),
+    MCP_WRITE("MCP file writing is not authorized on Android Agent."),
+    MCP_DELETE("MCP file deletion is not authorized on Android Agent."),
+    MCP_RECURSIVE_DELETE("Recursive MCP deletion is not authorized on Android Agent."),
+    CONFIG_QUERY("Remote configuration queries are disabled on Android Agent.")
 }

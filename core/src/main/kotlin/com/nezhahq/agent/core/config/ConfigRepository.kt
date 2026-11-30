@@ -47,6 +47,9 @@ interface ConfigRepository {
 
     fun saveRemoteCapability(capability: RemoteCapability, enabled: Boolean): Result<Unit>
 
+    /** An empty directory revokes the path grant for new MCP file operations. */
+    fun saveMcpWorkDirectory(directory: String): Result<Unit>
+
     fun saveAutoStart(enabled: Boolean): Result<Unit>
 
     /** Records the first-run prompt answer and marks the prompt as shown. */

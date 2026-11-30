@@ -43,8 +43,9 @@ import java.net.NetworkInterface
  */
 class SystemStateCollector(
     private val context: Context,
-    private val gpuCollector: GpuCollector,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    gpuCollector: GpuCollector,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val gpuUsages: suspend (Boolean) -> List<Double> = gpuCollector::getGpuUsages
 ) {
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -126,7 +127,7 @@ class SystemStateCollector(
 
         // ── 8. GPU 使用率（Root/Shizuku 模式可用）────────────────────────────
         val stateBuilder = State.newBuilder()
-            .addGpuSample { gpuCollector.getGpuUsages(isRootMode) }
+            .addGpuSample { gpuUsages(isRootMode) }
 
         return stateBuilder
             .setCpu(cpuUsage)
@@ -173,44 +174,36 @@ class SystemStateCollector(
      */
     private fun readNetworkTraffic(
         isRootMode: Boolean,
-        privilegedTraffic: TrafficSnapshot?
+        privilegedTraffic: TrafficCounters?
     ): TrafficReading? {
         val candidates = if (isRootMode) PRIVILEGED_TRAFFIC_SOURCES else UNPRIVILEGED_TRAFFIC_SOURCES
         return trafficSourceSelector.read(candidates) { source ->
             when (source) {
                 TrafficSource.PRIVILEGED_PROC_NET_DEV -> privilegedTraffic
                 TrafficSource.INTERFACE_TRAFFIC_STATS -> readInterfaceTrafficStats()
-                TrafficSource.NETWORK_STATS -> readNetworkStats()
-                TrafficSource.TOTAL_TRAFFIC_STATS -> readTotalTrafficStats()
+                TrafficSource.NETWORK_STATS -> readNetworkStats()?.let { TrafficCounters(it) }
+                TrafficSource.TOTAL_TRAFFIC_STATS -> readTotalTrafficStats()?.let { TrafficCounters(it) }
                 TrafficSource.DIRECT_PROC_NET_DEV -> ProcNetDevReader.read()
             }
         }
     }
 
-    private fun readInterfaceTrafficStats(): TrafficSnapshot? {
+    private fun readInterfaceTrafficStats(): TrafficCounters? {
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return null
         return runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
-            var rx = 0L
-            var tx = 0L
-            var hasRx = false
-            var hasTx = false
+            val counters = mutableMapOf<String, InterfaceTraffic>()
             while (interfaces.hasMoreElements()) {
                 val networkInterface = interfaces.nextElement()
                 if (networkInterface.isLoopback || isIgnoredTrafficInterface(networkInterface.name)) continue
 
-                val interfaceRx = TrafficStats.getRxBytes(networkInterface.name)
-                if (interfaceRx >= 0L) {
-                    rx = addWithoutOverflow(rx, interfaceRx) ?: return@runCatching null
-                    hasRx = true
-                }
-                val interfaceTx = TrafficStats.getTxBytes(networkInterface.name)
-                if (interfaceTx >= 0L) {
-                    tx = addWithoutOverflow(tx, interfaceTx) ?: return@runCatching null
-                    hasTx = true
+                val rx = TrafficStats.getRxBytes(networkInterface.name).takeIf { it >= 0L }
+                val tx = TrafficStats.getTxBytes(networkInterface.name).takeIf { it >= 0L }
+                if (rx != null || tx != null) {
+                    counters[networkInterface.name] = InterfaceTraffic(rx, tx)
                 }
             }
-            if (hasRx && hasTx) TrafficSnapshot(rx, tx) else null
+            interfaceTrafficCounters(counters)
         }.getOrNull()
     }
 

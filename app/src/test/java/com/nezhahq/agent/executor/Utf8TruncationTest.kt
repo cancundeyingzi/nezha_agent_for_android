@@ -6,14 +6,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * The directory listing protocol spends one byte on each entry's name length, so names really are
- * capped at 255 *bytes*. The cap itself is fine; cutting at an arbitrary byte was not, because a
- * 3-byte CJK character straddling the limit reached the dashboard as an undecodable fragment.
- */
+/** Error text must stay decodable when the relay's byte limit splits a multi-byte character. */
 class Utf8TruncationTest {
 
-    /** Matches `FileManager.MAX_ENTRY_NAME_BYTES`. */
+    /** A small limit lets the same tests cover mixed-width strings near the boundary. */
     private val protocolLimit = 255
 
     @Test

@@ -243,6 +243,7 @@ private class FixtureConfigRepository(port: Int) : ConfigRepository {
     override fun saveConnection(draft: ConnectionDraft) = rejected()
     override fun saveToolSettings(settings: KeepAliveSettings) = rejected()
     override fun saveRemoteCapability(capability: RemoteCapability, enabled: Boolean) = rejected()
+    override fun saveMcpWorkDirectory(directory: String) = rejected()
     override fun saveAutoStart(enabled: Boolean) = rejected()
     override fun saveAutoStartPromptResult(enabled: Boolean) = rejected()
     override fun saveSimulator(draft: SimulatorDraft) = rejected()

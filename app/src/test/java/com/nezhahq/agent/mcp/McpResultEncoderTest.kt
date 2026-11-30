@@ -6,6 +6,7 @@ import com.nezhahq.agent.core.mcp.*
 import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.task.TaskTypes
 import com.nezhahq.agent.executor.TaskExecutor
+import com.nezhahq.agent.executor.executeTask
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -82,7 +83,7 @@ class McpResultEncoderTest {
 
     @Test
     fun unsupportedAndTypeFailuresAreFalseAndPreserveUint64BitPatterns() {
-        listOf(12L, 13L, 14L, 18L, 19L, 20L, Long.MIN_VALUE, -1L).forEach { type ->
+        listOf(13L, 14L, Long.MIN_VALUE, -1L).forEach { type ->
             val result = encoder.unsupported(Long.MIN_VALUE, type)
             val wire = TaskResult.parseFrom(result.toByteArray())
             assertFalse(wire.successful)

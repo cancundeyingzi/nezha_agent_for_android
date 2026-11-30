@@ -154,11 +154,11 @@ class ApplicationHelperLeaseTest {
     }
 
     @Test fun invalidKernelIdentityRejectsHandshakeBeforeAnyRequestCanBeSent() {
-        for (current in listOf(identity(start = 100, group = 999), identity(uid = 0), identity(state = 'Z'), null)) {
+        for (current in listOf(identity(start = 101), identity(group = 999), identity(uid = 0), identity(state = 'Z'), null)) {
             val process = FakeProcess()
             val control = FakeControl().apply { this.current = current }
             val lease = lease(process, control)
-            assertThrows(HelperFailure::class.java) { lease.acceptIdentity(hello()) }
+            assertThrows(HelperFailure::class.java) { lease.acceptIdentity(hello().copy(startTimeTicks = 100)) }
             lease.closeAndAwait()
             assertEquals(0, control.signals)
             assertEquals(1, process.destroys) // Only the pre-request helper exists.

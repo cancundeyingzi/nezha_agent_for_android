@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import com.nezhahq.agent.service.AgentService
+import com.nezhahq.agent.service.AgentStopRequest
+import com.nezhahq.agent.appContainer
 import com.nezhahq.agent.ui.UiEvents
 import com.nezhahq.agent.util.Logger
 import com.nezhahq.agent.util.SafeErrorText
@@ -21,6 +23,7 @@ import rikka.shizuku.Shizuku
 internal class AndroidMainPlatform(context: Context, private val events: UiEvents) : ConnectionSettingsPlatform, RunControlPlatform {
     private val context = context.applicationContext
     override val sdkInt: Int get() = Build.VERSION.SDK_INT
+    override val agentStopState get() = context.appContainer.agentLifecycle.state
 
     override fun readClipboard(maxChars: Int): String = context.getSystemService(ClipboardManager::class.java)
         ?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
@@ -60,11 +63,12 @@ internal class AndroidMainPlatform(context: Context, private val events: UiEvent
                 } catch (_: Exception) { /* A settings UI failure does not prevent service startup. */ }
             }
         }
-        AgentService.startOrReload(context)
+        check(AgentService.startOrReload(context)) { "启动请求未被接受，请稍后重试" }
     }
 
-    override fun stopAgent() { context.stopService(Intent(context, AgentService::class.java)) }
-    override fun refreshCapabilities() { AgentService.requestCapabilityRefreshIfRunning(context) }
+    override fun stopAgent(): AgentStopRequest = context.appContainer.agentLifecycle.requestStop {
+        context.stopService(Intent(context, AgentService::class.java))
+    }
     override suspend fun readPermissions(autoStartEnabled: Boolean) = withContext(Dispatchers.IO) {
         PermissionChecker.getAllPermissionStatus(context, autoStartEnabled)
     }

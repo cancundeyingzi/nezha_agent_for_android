@@ -1,11 +1,16 @@
 package com.nezhahq.agent.service
 
 import com.nezhahq.agent.SilentLoggerRule
+import com.nezhahq.agent.collector.GpuCollector
+import com.nezhahq.agent.collector.GpuHardwareInfoCache
 import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.grpc.GrpcConnectionState
 import com.nezhahq.agent.grpc.GrpcTransportMode
 import io.grpc.Status
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +33,93 @@ import proto.Nezha.Receipt
 
 class ConnectionSupervisorTest {
     @get:Rule val logger = SilentLoggerRule()
+
+    @Test fun blockedGpuAcrossReconnectsOnlyUpdatesTheCurrentHostAndTheNextHandshakeUsesCache() = runBlocking {
+        val release = CountDownLatch(1)
+        val queries = AtomicInteger()
+        val cache = GpuHardwareInfoCache(query = {
+            queries.incrementAndGet()
+            check(release.await(20, TimeUnit.SECONDS))
+            "Renderer" to "Vendor"
+        })
+        val base = Host.newBuilder().setPlatform("Android").setMemTotal(1024).build()
+        val reports = Channel<Pair<Int, Host>>(Channel.UNLIMITED)
+        val online = Channel<Unit>(Channel.UNLIMITED)
+        val tasks = Channel<Unit>(Channel.UNLIMITED)
+        val failTasks = Channel<Unit>(Channel.UNLIMITED)
+        val supplementFailed = CompletableDeferred<Unit>()
+        val nextReceipt = CompletableDeferred<Unit>()
+        val connection = RuntimeTestConnection().apply { connect() }
+        var generation = 0
+        val reporter = MetricReporter(this,
+            collectHost = { base.toBuilder().addAllGpu(GpuCollector(hardwareInfo = cache).getGpuNames()).build() },
+            collectState = { State.getDefaultInstance() }, fetchGeoIp = { GeoIP.getDefaultInstance() },
+            currentGeoIpReporter = { {} }, stateReportIntervalMillis = 10, awaitGpuName = cache::awaitName)
+        val supervisor = ConnectionSupervisor(connection, { state, _ ->
+            if (state == GrpcConnectionState.CONNECTED) online.trySend(Unit)
+        }, reportInitial = {
+            val current = ++generation
+            reporter.reportInitial(this) { host ->
+                reports.send(current to host)
+                if (current == 2 && host.gpuCount != 0) {
+                    supplementFailed.complete(Unit)
+                    throw IOException("test GPU report failure")
+                }
+            }
+        }, reportState = { _, onReceipt ->
+            val current = generation
+            reporter.reportState({ states -> flow { states.collect { emit(Receipt.getDefaultInstance()) } } }) {
+                onReceipt()
+                if (current == 2 && supplementFailed.isCompleted) nextReceipt.complete(Unit)
+            }
+        }, dispatchTasks = {
+            tasks.send(Unit)
+            failTasks.receive()
+            throw IOException("test reconnect")
+        }, reconnectBackoff = ReconnectBackoffPolicy(jitter = BackoffJitter { 0 }))
+        val running = launch { supervisor.run() }
+        try {
+            withTimeout(10_000) {
+                repeat(2) { index ->
+                    assertEquals(index + 1 to base, reports.receive())
+                    online.receive()
+                    tasks.receive()
+                    if (index == 0) failTasks.send(Unit)
+                }
+                release.countDown()
+                val withGpu = base.toBuilder().addGpu("Renderer").build()
+                assertEquals(2 to withGpu, reports.receive())
+                nextReceipt.await()
+                failTasks.send(Unit)
+                assertEquals(3 to withGpu, reports.receive())
+                online.receive()
+                tasks.receive()
+            }
+            assertTrue(reports.tryReceive().isFailure)
+            assertEquals(1, queries.get())
+        } finally {
+            release.countDown()
+            withTimeout(5_000) { running.cancelAndJoin() }
+        }
+    }
+
+    @Test fun grpcStatusCancellationDuringShutdownDoesNotDisconnectOrPublishReconnect() = runBlocking {
+        val connection = RuntimeTestConnection().apply { connect() }
+        val entered = CompletableDeferred<Unit>()
+        val states = mutableListOf<GrpcConnectionState>()
+        val supervisor = ConnectionSupervisor(connection, { state, _ -> states += state },
+            reportInitial = {
+                entered.complete(Unit)
+                try { awaitCancellation() } finally { throw Status.CANCELLED.asException() }
+            },
+            reportState = { _, _ -> fail("cancelled handshake must not report state") },
+            dispatchTasks = { fail("cancelled handshake must not dispatch tasks") })
+        val running = launch { supervisor.run() }
+        withTimeout(5_000) { entered.await(); running.cancelAndJoin() }
+        assertEquals(0, connection.disconnects)
+        assertEquals(1, connection.connects)
+        assertEquals(listOf(GrpcConnectionState.CONNECTING), states)
+    }
 
     @Test fun geoIpTimeoutAndFailuresNeverPreventOnlineOrRestartTheHealthyStreams() = runBlocking {
         val parent = Job(coroutineContext[Job])
@@ -55,7 +147,7 @@ class ConnectionSupervisorTest {
             }, stateReportIntervalMillis = 10, geoIpFetchTimeoutMillis = 100, geoIpRetryDelayMillis = 10)
         val supervisor = ConnectionSupervisor(connection,
             { state, _ -> if (state == GrpcConnectionState.CONNECTED) online.complete(Unit) },
-            reportInitial = { reporter.reportInitial {} },
+            reportInitial = { reporter.reportInitial(this) {} },
             reportState = { _, onReceipt ->
                 stateStreams++
                 reporter.reportState({ states -> flow { states.collect { emit(Receipt.getDefaultInstance()) } } }, onReceipt)
@@ -170,7 +262,8 @@ class ConnectionSupervisorTest {
                 collectState = { error("eager metric collection") },
                 fetchGeoIp = { error("eager network fetch") },
                 currentGeoIpReporter = { error("eager connection lookup") })
-            TaskDispatcher(RemoteCapabilities(), createMcpSession = { _, _ -> error("eager backend creation") })
+            TaskDispatcher(RemoteCapabilities(), createMcpSession = { _, _ -> error("eager backend creation") },
+                executeShortTask = { _, _ -> error("eager task execution") })
             StreamSessionManager(scope, Channel<TaskResult>(),
                 runSession = { error("eager legacy session") }, parseRequest = { error("eager parsing") })
             ConnectionSupervisor(connection, { _, _ -> error("eager status publication") },

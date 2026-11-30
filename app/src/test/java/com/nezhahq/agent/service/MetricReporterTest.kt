@@ -1,7 +1,13 @@
 package com.nezhahq.agent.service
 
 import com.nezhahq.agent.SilentLoggerRule
+import com.nezhahq.agent.collector.GpuCollector
+import com.nezhahq.agent.collector.GpuHardwareInfoCache
+import com.nezhahq.agent.collector.GpuUsageSampler
+import com.nezhahq.agent.collector.addGpuSample
+import com.nezhahq.agent.collector.readGpuDumpsys
 import com.nezhahq.agent.util.DashboardSessionTimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -9,6 +15,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -21,10 +28,69 @@ import org.junit.Rule
 import org.junit.Test
 import proto.Nezha.GeoIP
 import proto.Nezha.Host
+import proto.Nezha.Receipt
 import proto.Nezha.State
 
 class MetricReporterTest {
     @get:Rule val logger = SilentLoggerRule()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun slowGpuFallbackDoesNotDelayStateReceipts() = runBlocking<Unit> {
+        val fallbackStarted = CompletableDeferred<Unit>()
+        val fallbackFinished = CompletableDeferred<Unit>()
+        val sampler = GpuUsageSampler(
+            collect = {
+                readGpuDumpsys { command, _ ->
+                    if ("SurfaceFlinger" !in command) {
+                        delay(750)
+                        ""
+                    } else {
+                        fallbackStarted.complete(Unit)
+                        try { awaitCancellation() } finally { fallbackFinished.complete(Unit) }
+                    }
+                }?.let(::listOf).orEmpty()
+            },
+            nowMillis = { System.nanoTime() / 1_000_000 },
+            intervalMillis = 60_000
+        )
+        val sampling = launch { sampler.run { true } }
+        val reported = Channel<State>(Channel.UNLIMITED)
+        val receipts = Channel<Unit>(Channel.UNLIMITED)
+        val reporter = MetricReporter(
+            runtimeScope = this,
+            collectHost = { Host.getDefaultInstance() },
+            collectState = { State.newBuilder().setMemUsed(42L).addGpuSample { sampler.recent(true) }.build() },
+            fetchGeoIp = { null },
+            currentGeoIpReporter = { null },
+            stateReportIntervalMillis = 10,
+            stateReceiptTimeoutMillis = 500
+        )
+        val reporting = launch {
+            reporter.reportState({ states -> channelFlow {
+                states.collect {
+                    reported.send(it)
+                    send(Receipt.getDefaultInstance())
+                }
+            } }, onReceipt = { receipts.trySend(Unit) })
+        }
+        try {
+            withTimeout(1_500) { fallbackStarted.await() }
+            while (reported.tryReceive().isSuccess) Unit
+            while (receipts.tryReceive().isSuccess) Unit
+            withTimeout(750) {
+                repeat(3) {
+                    val state = reported.receive()
+                    assertEquals(42L, state.memUsed)
+                    assertEquals(0, state.gpuCount)
+                    receipts.receive()
+                }
+            }
+            withTimeout(3_000) { fallbackFinished.await() }
+        } finally {
+            sampling.cancelAndJoin()
+            reporting.cancelAndJoin()
+        }
+    }
 
     @Test fun oldNetworkCompletionCannotClearANewerProbeAndParentCancellationJoinsAllProbes() = runBlocking {
         val parent = Job(coroutineContext[Job])
@@ -131,10 +197,31 @@ class MetricReporterTest {
             })
         assertTrue(order.isEmpty())
         reporter.reportInitial(
+            sessionScope = this,
             reportHost = { assertEquals(host, it); order += "report-host" })
         assertEquals(listOf("collect-host", "report-host"), order)
         withTimeout(5_000) { reported.await() }
         assertEquals(listOf("collect-host", "report-host", "fetch-geoip", "report-geoip"), order)
+    }
+
+    @Test fun firstGpuQueryFailureStillDeliversOneSupplementToTheSameSession() = runBlocking {
+        val queries = AtomicInteger()
+        val cache = GpuHardwareInfoCache(query = {
+            if (queries.incrementAndGet() == 1) null else "Renderer" to "Vendor"
+        }, nowMillis = { System.nanoTime() / 1_000_000 }, retryDelayMillis = 40L)
+        val collector = GpuCollector(hardwareInfo = cache)
+        val host = Host.newBuilder().setPlatform("Android").build()
+        val reports = mutableListOf<Host>()
+        val reporter = MetricReporter(this,
+            collectHost = { host.toBuilder().addAllGpu(collector.getGpuNames()).build() },
+            collectState = { error("not a state stream") },
+            fetchGeoIp = { GeoIP.getDefaultInstance() }, currentGeoIpReporter = { {} },
+            awaitGpuName = cache::awaitName)
+        withTimeout(5_000) {
+            reporter.reportInitial(this) { reports.add(it) }
+        }
+        assertEquals(listOf(host, host.toBuilder().addGpu("Renderer").build()), reports)
+        assertEquals(2, queries.get())
     }
 
     @Test fun geoIpTimeoutRetriesInTheBackgroundAndRuntimeCancellationStopsTheRetry() = runBlocking {
@@ -151,7 +238,7 @@ class MetricReporterTest {
             }, currentGeoIpReporter = { error("failed probes must not resolve a reporter") },
             geoIpFetchTimeoutMillis = 100, geoIpRetryDelayMillis = 10)
         try {
-            withTimeout(5_000) { reporter.reportInitial { hosts++ } }
+            withTimeout(5_000) { reporter.reportInitial(this) { hosts++ } }
             assertEquals(1, hosts)
             assertFalse(fetchStopped.isCompleted)
             withTimeout(5_000) { retried.await() }

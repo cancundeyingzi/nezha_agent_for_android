@@ -6,6 +6,8 @@ import com.nezhahq.agent.core.mcp.ExecResult
 import com.nezhahq.agent.core.mcp.FsEntry
 import com.nezhahq.agent.core.mcp.FsListResult
 import com.nezhahq.agent.core.mcp.FsReadResult
+import com.nezhahq.agent.core.mcp.FsWriteResult
+import com.nezhahq.agent.core.mcp.FsDeleteResult
 import com.nezhahq.agent.core.mcp.McpBusinessError
 import com.nezhahq.agent.core.mcp.McpLimits
 import com.nezhahq.agent.core.mcp.McpPolicy
@@ -47,6 +49,8 @@ class McpResultEncoder(private val maxResultBytes: Int = McpLimits.MAX_TASK_RESU
             McpTaskFamily.EXEC -> ExecResult(error = error.message)
             McpTaskFamily.FS_LIST -> FsListResult(error = error.message)
             McpTaskFamily.FS_READ -> FsReadResult(error = error.message)
+            McpTaskFamily.FS_WRITE -> FsWriteResult(error = error.message)
+            McpTaskFamily.FS_DELETE -> FsDeleteResult(error = error.message)
             null -> return unsupported(id, type)
         }
         return encode(id, type, result)
@@ -76,6 +80,11 @@ class McpResultEncoder(private val maxResultBytes: Int = McpLimits.MAX_TASK_RESU
     private fun writeResult(json: JsonWriter, result: McpResult) {
         json.beginObject()
         when (result) {
+            is FsWriteResult -> {
+                json.name("size").value(result.size)
+                json.name("sha256").value(result.sha256)
+            }
+            is FsDeleteResult -> json.name("deleted_count").value(result.deletedCount.toLong())
             is ExecResult -> {
                 json.name("exit_code").value(result.exitCode)
                 json.name("stdout").value(result.stdout)
@@ -107,6 +116,8 @@ class McpResultEncoder(private val maxResultBytes: Int = McpLimits.MAX_TASK_RESU
     }
 
     private fun tooLarge(result: McpResult): McpResult = when (result) {
+        is FsWriteResult -> FsWriteResult(error = OUTPUT_TOO_LARGE)
+        is FsDeleteResult -> FsDeleteResult(result.deletedCount, OUTPUT_TOO_LARGE)
         is ExecResult -> result.copy(
             stdout = "",
             stderr = "",

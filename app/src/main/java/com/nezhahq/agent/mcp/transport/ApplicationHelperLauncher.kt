@@ -26,6 +26,9 @@ class ApplicationHelperLauncher internal constructor(
 
     override suspend fun launch(spec: HelperLaunchSpec): HelperProcessLease {
         require(spec.lifetimeMillis in 1..HelperProtocol.MAX_LIFETIME_MILLIS)
+        if (spec.scopedDownload || spec.scopedMutation) throw HelperFailure(McpBusinessError(
+            McpErrorCode.CAPABILITY_UNAVAILABLE, "Scoped transfer requires a selected privileged helper"
+        ))
         return HelperIoPools.launch.run(owner, abandoned = { it.close() }) {
             try {
                 // Every argument and environment value below comes from this app, never Task.data.
@@ -41,10 +44,10 @@ class ApplicationHelperLauncher internal constructor(
                 ApplicationHelperLease.start(uid, AndroidApplicationProcessControl, owner = owner) { processStarter(builder) }
             } catch (failure: HelperFailure) {
                 throw failure
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 throw HelperFailure(McpBusinessError(
                     McpErrorCode.CAPABILITY_UNAVAILABLE, "Application app_process helper could not be started"
-                ))
+                )).also { it.initCause(failure) }
             }
         }
     }
@@ -54,7 +57,7 @@ class ApplicationHelperLauncher internal constructor(
     }
 }
 
-private object AndroidApplicationProcessControl : ApplicationProcessControl {
+internal object AndroidApplicationProcessControl : ApplicationProcessControl {
     override fun prepareExitProof(expectedUid: Int): ApplicationProcessExitFactory =
         if (Build.VERSION.SDK_INT == 23) Api23ChildReaper.prepare(expectedUid)
         else ApplicationProcessExitFactory(::javaProcessExitProof)

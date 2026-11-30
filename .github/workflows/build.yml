@@ -19,6 +19,9 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      device_artifact_id: ${{ steps.device_apks.outputs.artifact-id }}
+      device_build_attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,12 +43,27 @@ jobs:
       - name: Unit tests
         run: ./gradlew :core:test :app:testDebugUnitTest
 
+      - name: Verify prebuilt device artifact and result handling
+        run: python3 -B -m unittest discover -s scripts/tests -v
+
       - name: Release lint
         run: ./gradlew :app:lintRelease
 
       # Both variants run R8; r1test adds a debug signature and a separate application ID.
       - name: Release and R1 test builds
-        run: ./gradlew :app:assembleRelease :app:assembleR1test
+        run: ./gradlew :app:assembleRelease :app:assembleR1test :app:assembleR1testAndroidTest
+
+      - name: Prepare exact target and instrumentation APK pair
+        run: python3 scripts/device-artifacts.py prepare build/device-apks
+
+      - name: Upload prebuilt device test bundle
+        id: device_apks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: device-apks-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/device-apks/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Archive reports, APKs, mappings and source metadata
         if: always()
@@ -64,8 +82,10 @@ jobs:
             core/build/reports/dependency-locks/
             app/build/outputs/apk/release/
             app/build/outputs/apk/r1test/
+            app/build/outputs/apk/androidTest/r1test/
             app/build/outputs/mapping/release/
             app/build/outputs/mapping/r1test/
+            app/build/outputs/mapping/r1testAndroidTest/
             app/gradle.lockfile
             core/gradle.lockfile
             gradle/libs.versions.toml
@@ -76,6 +96,9 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      DEVICE_BUILD_ARTIFACT_ID: ${{ needs.test.outputs.device_artifact_id }}
+      DEVICE_BUILD_ATTEMPT: ${{ needs.test.outputs.device_build_attempt }}
     strategy:
       fail-fast: false
       matrix:
@@ -96,7 +119,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Validate producer artifact reference
+        run: python3 scripts/device-artifacts.py producer-reference
+      - name: Download main job APK pair and mapping
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.test.outputs.device_artifact_id }}
+          merge-multiple: true
+          path: build/device-apks
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -115,14 +145,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: device-api-${{ matrix.api }}-${{ github.sha }}
+          name: device-api-${{ matrix.api }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             build/ci-evidence/
-            app/build/outputs/apk/r1test/
-            app/build/outputs/apk/androidTest/r1test/
-            app/build/outputs/mapping/r1test/
-            app/build/outputs/androidTest-results/
-            app/build/reports/androidTests/
+            build/device-apks/
             build/device-evidence/
             app/gradle.lockfile
             core/gradle.lockfile

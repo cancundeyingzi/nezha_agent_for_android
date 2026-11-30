@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import com.nezhahq.agent.util.privateMcpWorkspace
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,6 +30,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.nezhahq.agent.grpc.GrpcConnectionState
 import com.nezhahq.agent.core.config.StorageStatus
+import com.nezhahq.agent.core.mcp.McpFsPath
+import com.nezhahq.agent.core.model.RemoteCapabilities
+import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.util.Logger
 import com.nezhahq.agent.MainViewModel
 
@@ -106,7 +110,7 @@ fun ConfigScreenContent(
                 )
             ) {
                 Text(
-                    "配置存储不可用",
+                    if (config.resetPending) "配置重置待完成" else "配置存储不可用",
                     style = MaterialTheme.typography.titleMedium,
                     color = LgError
                 )
@@ -123,7 +127,7 @@ fun ConfigScreenContent(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !config.recovering
                 ) {
-                    Text(if (config.retrying) "正在重试…" else "重试读取", fontWeight = FontWeight.Bold)
+                    Text(if (config.retrying) "正在重试…" else if (config.resetPending) "重试重置" else "重试读取", fontWeight = FontWeight.Bold)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 GlassButtonSecondary(
@@ -265,17 +269,29 @@ fun ConfigScreenContent(
                     },
                     modifier = Modifier.weight(1f),
                     // 加载未完成时禁止启动，避免用空配置启动探针。
-                    enabled = config.canPersist && !state.run.savingStart && state.run.pendingStart == null
+                    enabled = config.canPersist && !state.run.savingStart && state.run.pendingStart == null && !state.run.stop.blocksStart
                 ) {
                     Text("启动探针", fontWeight = FontWeight.Bold)
                 }
 
                 GlassButtonSecondary(
                     onClick = { vm.stopAgent() },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    enabled = state.run.stop.phase != com.nezhahq.agent.service.AgentStopPhase.STOPPING
                 ) {
-                    Text("停止探针", fontWeight = FontWeight.Bold)
+                    Text(when (state.run.stop.phase) {
+                        com.nezhahq.agent.service.AgentStopPhase.STOPPING -> "正在停止…"
+                        com.nezhahq.agent.service.AgentStopPhase.PENDING -> "重试停止"
+                        else -> "停止探针"
+                    }, fontWeight = FontWeight.Bold)
                 }
+            }
+            if (state.run.stop.phase != com.nezhahq.agent.service.AgentStopPhase.NONE) {
+                Text(when (state.run.stop.phase) {
+                    com.nezhahq.agent.service.AgentStopPhase.STOPPING -> "正在等待探针资源退出…"
+                    com.nezhahq.agent.service.AgentStopPhase.PENDING -> "探针清理尚未完成，请重试停止；完成前不能重新启动。"
+                    else -> "后台探针服务已停止"
+                }, style = MaterialTheme.typography.bodySmall, color = LgOnSurfaceVariant)
             }
         }
 
@@ -366,9 +382,7 @@ fun ConfigScreenContent(
             // 远程 Shell 权限与 rootMode 解耦，需用户显式开启。
             EtherToggleRow(
                 checked = config.capabilities.shellEnabled,
-                onCheckedChange = { newValue ->
-                    vm.toggleRemoteCommand(newValue)
-                },
+                onCheckedChange = { vm.setRemoteCapability(RemoteCapability.SHELL, it) },
                 title = "允许面板远程执行命令",
                 description = "允许命令、交互终端和 MCP Exec；关闭后拒绝新请求并取消活动 MCP 命令",
                 enabled = config.canPersist
@@ -387,30 +401,38 @@ fun ConfigScreenContent(
 
             EtherToggleRow(
                 checked = config.capabilities.fileManagerEnabled,
-                onCheckedChange = { newValue ->
-                    vm.toggleRemoteFileManager(newValue)
-                },
+                onCheckedChange = { vm.setRemoteCapability(RemoteCapability.FILE_MANAGER, it) },
                 title = "允许面板远程管理文件",
-                description = "允许文件管理和 MCP 目录列表、文件读取；关闭后拒绝新请求并取消活动 MCP 文件任务",
+                description = "允许传统文件管理、MCP 列表和读取，以及工作目录内的 MCP 下载",
                 enabled = config.canPersist
             )
             if (config.capabilities.fileManagerEnabled) {
                 Text(
-                    "⚠️ 安全警告：本应用持有「所有文件访问」权限，开启后面板可读写设备上几乎全部文件，" +
-                            "包括照片、下载目录和其他应用的公共数据。",
+                    "传统文件管理可在设备授予的权限范围内读写文件，包括照片和下载内容。MCP 工作目录只限制新增的写入、删除和传输。",
                     style = MaterialTheme.typography.bodySmall,
                     color = LgError,
                     modifier = Modifier.padding(start = 52.dp, top = 4.dp)
+                )
+                McpFileSettings(
+                    config.capabilities, config.canPersist, vm::setRemoteCapability, vm::saveMcpWorkDirectory,
+                    vm::usePrivateMcpDirectory
                 )
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
             EtherToggleRow(
+                checked = config.capabilities.configQueryEnabled,
+                onCheckedChange = { vm.setRemoteCapability(RemoteCapability.CONFIG_QUERY, it) },
+                title = "允许面板查询配置",
+                description = "仅通过已验证的 TLS 连接返回脱敏配置",
+                enabled = config.canPersist
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            EtherToggleRow(
                 checked = config.capabilities.natEnabled,
-                onCheckedChange = { newValue ->
-                    vm.toggleRemoteNat(newValue)
-                },
+                onCheckedChange = { vm.setRemoteCapability(RemoteCapability.NAT, it) },
                 title = "允许面板内网穿透",
                 description = "允许 TaskType 9 通过本机转发 TCP 流量；关闭后新请求立即生效",
                 enabled = config.canPersist
@@ -535,6 +557,67 @@ fun ConfigScreenContent(
 
         // 底部留白：为浮动 Pill 导航栏 + 系统导航栏留出足够滚动空间
         Spacer(modifier = Modifier.height(100.dp))
+    }
+}
+
+@Composable
+private fun McpFileSettings(
+    grants: RemoteCapabilities,
+    enabled: Boolean,
+    setCapability: (RemoteCapability, Boolean) -> Unit,
+    saveDirectory: (String) -> Unit,
+    usePrivateDirectory: () -> Unit
+) {
+    var directory by remember(grants.mcpWorkDirectory) { mutableStateOf(grants.mcpWorkDirectory) }
+    val valid = McpFsPath.isValidWorkDirectory(directory)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 12.dp)) {
+        EtherTextField(
+            value = directory,
+            onValueChange = { directory = it },
+            label = "MCP 工作目录",
+            enabled = enabled
+        )
+        Text(
+            if (valid) "选择应用专用目录，或填写已创建的主共享存储子目录。高权限写入和删除要求所选后端能验证并操作同一目录；高权限下载支持共享存储子目录。清空并保存可撤销工作目录授权。"
+            else "请填写绝对目录路径，去掉末尾斜杠及 . 或 .. 路径段。",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (valid) LgOnSurfaceVariant else LgError
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GlassButtonSecondary(
+                onClick = { saveDirectory(directory) },
+                modifier = Modifier.weight(1f),
+                enabled = enabled && valid && directory != grants.mcpWorkDirectory
+            ) { Text("保存工作目录") }
+            GlassButtonSecondary(onClick = usePrivateDirectory, modifier = Modifier.weight(1f), enabled = enabled) {
+                Text("使用应用专用目录")
+            }
+        }
+        EtherToggleRow(
+            checked = grants.mcpWriteEnabled,
+            onCheckedChange = { setCapability(RemoteCapability.MCP_WRITE, it) },
+            title = "允许 MCP 写入和上传",
+            description = "可在已保存的工作目录内创建或覆盖文件",
+            enabled = enabled && (grants.mcpWriteEnabled || grants.mcpWorkDirectory.isNotEmpty())
+        )
+        EtherToggleRow(
+            checked = grants.mcpDeleteEnabled,
+            onCheckedChange = { setCapability(RemoteCapability.MCP_DELETE, it) },
+            title = "允许 MCP 删除",
+            description = "可删除工作目录内的普通文件和空目录",
+            enabled = enabled && (grants.mcpDeleteEnabled || grants.mcpWorkDirectory.isNotEmpty())
+        )
+        if (grants.mcpDeleteEnabled) {
+            val privatePath = privateMcpWorkspace(LocalContext.current).path
+            val privateDirectory = grants.mcpWorkDirectory == privatePath || grants.mcpWorkDirectory.startsWith("$privatePath/")
+            EtherToggleRow(
+                checked = grants.mcpRecursiveDeleteEnabled,
+                onCheckedChange = { setCapability(RemoteCapability.MCP_RECURSIVE_DELETE, it) },
+                title = "允许 MCP 递归删除",
+                description = "Android 8 及以上可在有权访问的应用专用工作区逐项删除，每次最多 1000 项、32 层",
+                enabled = enabled && (grants.mcpRecursiveDeleteEnabled || (Build.VERSION.SDK_INT >= 26 && privateDirectory))
+            )
+        }
     }
 }
 

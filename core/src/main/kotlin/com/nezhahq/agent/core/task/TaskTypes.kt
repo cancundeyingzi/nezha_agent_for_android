@@ -37,12 +37,8 @@ object TaskTypes {
         TERMINAL_LEGACY,
         UPGRADE,
         REPORT_HOST_INFO,
-        REPORT_CONFIG,
         APPLY_CONFIG,
-        SERVER_TRANSFER_APPLY,
-        FS_WRITE,
-        FS_DELETE,
-        FS_TRANSFER
+        SERVER_TRANSFER_APPLY
     )
 
     fun isKnownUnsupportedOnAndroid(type: Long): Boolean = type in UNSUPPORTED_ON_ANDROID

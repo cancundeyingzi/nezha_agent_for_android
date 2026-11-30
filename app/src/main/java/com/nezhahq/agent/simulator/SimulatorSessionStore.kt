@@ -53,6 +53,7 @@ internal class SimulatorSessionStore(private val io: CoroutineDispatcher = Dispa
     private val cleanupScope = CoroutineScope(SupervisorJob() + io)
     private var nextId = 0L
     private var slot: Session? = null
+    private var resetBlocked = false
     private val mutable = MutableStateFlow(SimulatorRunState())
     val state = mutable.asStateFlow()
 
@@ -79,12 +80,14 @@ internal class SimulatorSessionStore(private val io: CoroutineDispatcher = Dispa
     }
 
     fun reserve(): Session? = synchronized(lock) {
-        if (slot != null) return@synchronized null
+        if (resetBlocked || slot != null) return@synchronized null
         Session(++nextId).also {
             slot = it
             mutable.value = SimulatorRunState(SimulatorPhase.STARTING, it.id, lastStatus = "正在保存模拟器配置…")
         }
     }
+
+    fun blockForReset(blocked: Boolean) = synchronized(lock) { resetBlocked = blocked }
 
     fun captureConfigurationReset(): SimulatorResetToken = synchronized(lock) {
         SimulatorResetToken(nextId, slot?.id)
@@ -103,7 +106,7 @@ internal class SimulatorSessionStore(private val io: CoroutineDispatcher = Dispa
 
     fun start(session: Session, threadCount: Int, run: suspend (Session) -> Unit): Boolean {
         val job = synchronized(lock) {
-            if (slot !== session || !session.admission || session.job != null) return false
+            if (resetBlocked || slot !== session || !session.admission || session.job != null) return false
             cleanupScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     run(session)

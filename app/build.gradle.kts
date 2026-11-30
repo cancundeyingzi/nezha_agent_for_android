@@ -27,8 +27,8 @@ android {
         applicationId = "com.nezhahq.agent"
         minSdk = 23
         targetSdk = 35
-        versionCode = 386
-        versionName = "A0.11.0-r1"
+        versionCode = 389
+        versionName = "2.5.0+android.0.11.1"
         testInstrumentationRunner = "com.nezhahq.agent.device.DeviceTestRunner"
         testInstrumentationRunnerArguments["timeout_msec"] = "60000"
         manifestPlaceholders["appLabel"] = "@string/app_name"
@@ -69,6 +69,7 @@ android {
         jvmTarget = "17"
     }
     buildFeatures {
+        buildConfig = true
         compose = true
     }
     testOptions {

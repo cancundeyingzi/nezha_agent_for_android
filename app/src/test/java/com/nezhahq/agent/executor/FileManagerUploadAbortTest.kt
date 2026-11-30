@@ -5,6 +5,7 @@ import com.google.protobuf.ByteString
 import com.nezhahq.agent.SilentLoggerRule
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -23,7 +24,6 @@ import org.junit.rules.TemporaryFolder
 import proto.Nezha
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.InputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -44,10 +44,9 @@ class FileManagerUploadAbortTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
-    fun `final save into an existing directory aborts and drains download and upload residue`() = runBlocking {
+    fun `failed save after the complete body permits the next download`() = runBlocking {
         val directory = temporaryFolder.newFolder("directory-target")
         val original = File(directory, "keep.txt").apply { writeText("original") }
-        val residualTarget = File(temporaryFolder.newFolder("after-save-failure"), "must-not-exist.bin")
         val context = cacheDirContext()
         val source = MapDownloadSource(mapOf("legit" to "hello".toByteArray()))
         val output = Collections.synchronizedList(mutableListOf<ByteArray>())
@@ -58,51 +57,89 @@ class FileManagerUploadAbortTest {
                 frames = listOf(
                     uploadRequest(directory.absolutePath, 3),
                     byteArrayOf(7, 8, 9),
-                    downloadRequest("legit"),
-                    uploadRequest(residualTarget.absolutePath, 0)
+                    downloadRequest("legit")
                 ),
-                expectedOutputFrames = 2,
+                expectedOutputFrames = 4,
                 output = output
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
 
         assertTrue(directory.isDirectory)
         assertEquals("original", original.readText())
-        assertEquals(emptyList<String>(), source.openedPaths)
-        assertFalse(residualTarget.exists())
-        assertEquals(2, output.size)
+        assertEquals(listOf("legit"), source.openedPaths)
+        assertEquals(4, output.size)
         assertTrue(output[1].startsWith(ERROR_MAGIC))
-        assertTrue(String(output[1], Charsets.UTF_8).contains("重新打开文件管理会话"))
+        assertArrayEquals("hello".toByteArray(), output.last())
         assertTrue(context.cacheDir.listFiles().orEmpty().isEmpty())
     }
 
     @Test
-    fun `a cache open failure drains residue without logging the failure contents`() = runBlocking {
+    fun `a cache open failure drains complete raw frames before accepting another command`() {
+        verifyCacheFailureDrainsBody(::IOException)
+    }
+
+    @Test
+    fun `an argument error opening the cache does not invalidate the upload length`() {
+        verifyCacheFailureDrainsBody(::IllegalArgumentException)
+    }
+
+    private fun verifyCacheFailureDrainsBody(failure: (String) -> Exception) = runBlocking {
         val secret = "private-upload-path-48291"
         val source = MapDownloadSource(mapOf("legit" to "hello".toByteArray()))
         val output = Collections.synchronizedList(mutableListOf<ByteArray>())
         val manager = FileManager(
             context = object : ContextWrapper(null) {
-                override fun getCacheDir(): File = throw IOException(secret)
+                override fun getCacheDir(): File = throw failure(secret)
             },
             streamId = "cannot-open-cache",
             openIoStream = scriptedSession(
-                frames = listOf(uploadRequest("/target", 4), downloadRequest("legit")),
-                expectedOutputFrames = 2,
+                frames = listOf(uploadRequest("/target", 8), byteArrayOf(3, 2),
+                    downloadRequest("legit"), downloadRequest("legit")),
+                expectedOutputFrames = 4,
                 output = output
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
 
-        assertEquals(emptyList<String>(), source.openedPaths)
-        assertEquals(2, output.size)
+        assertEquals(listOf("legit"), source.openedPaths)
+        assertEquals(4, output.size)
+        assertTrue(output[1].startsWith(ERROR_MAGIC))
+        assertArrayEquals("hello".toByteArray(), output.last())
         assertFalse(silentLogger.messages.joinToString().contains(secret))
-        assertTrue(String(output[1], Charsets.UTF_8).contains("重新打开文件管理会话"))
+        assertFalse(output[1].toString(Charsets.UTF_8).contains(secret))
+    }
+
+    @Test fun heartbeatsCannotKeepAnAbandonedUploadOrDrainAlive() = runBlocking {
+        for (failCache in listOf(false, true)) {
+            val cache = temporaryFolder.newFolder()
+            val context = object : ContextWrapper(null) {
+                override fun getCacheDir(): File = if (failCache) throw IOException("test") else cache
+            }
+            val manager = FileManager(context, "incomplete", { outgoing -> channelFlow {
+                launch { outgoing.collect {} }
+                send(dataFrame(uploadRequest("/unused", 100)))
+                send(dataFrame(byteArrayOf(1)))
+                while (true) { delay(10); send(dataFrame(byteArrayOf())) }
+            } }, progressTimeoutMillis = 150)
+            withTimeout(3_000) { manager.run() }
+            assertTrue("failCache=$failCache", cache.listFiles().orEmpty().isEmpty())
+        }
+    }
+
+    @Test fun aPeerIgnoringTheLastDownloadFrameCannotOccupyTheFileSlot() = runBlocking {
+        val source = MapDownloadSource(mapOf("tiny" to byteArrayOf(1)))
+        val manager = FileManager(cacheDirContext(), "stalled-output", { outgoing -> channelFlow {
+            launch { outgoing.collect { if (it.data.toByteArray().contentEquals(byteArrayOf(1))) awaitCancellation() } }
+            send(dataFrame(downloadRequest("tiny")))
+            awaitCancellation()
+        } }, downloads = source, progressTimeoutMillis = 150)
+        withTimeout(3_000) { manager.run() }
+        assertEquals(listOf("tiny"), source.openedPaths)
     }
 
     @Test
@@ -129,7 +166,7 @@ class FileManagerUploadAbortTest {
                 expectedOutputFrames = 2,
                 output = output
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -155,10 +192,6 @@ class FileManagerUploadAbortTest {
                 streamId = "abort-before-open",
                 openIoStream = scriptedSession(
                     frames = listOf(
-                        // Rejected by UploadSession.validateDeclaredSize, i.e. before any session
-                        // exists. The over-send test above aborts from Active; this one has to abort
-                        // straight out of Idle, which is the path the state machine originally
-                        // missed — the dashboard pushes the file either way.
                         uploadRequest("/never/written", declaredSize = OVERSIZE_DECLARED_BYTES),
                         listDirRequest("/residual/dir"),
                         downloadRequest("legit"),
@@ -167,17 +200,61 @@ class FileManagerUploadAbortTest {
                     expectedOutputFrames = 2,
                     output = output
                 ),
-                downloadSourceOverride = source
+                downloads = source
             )
 
             withTimeout(TEST_TIMEOUT_MS) { manager.run() }
 
             assertEquals("a discarded chunk opened a download", emptyList<String>(), source.openedPaths)
             assertFalse("a discarded chunk started a new upload", residualUploadTarget.exists())
-            assertEquals("residual chunks produced responses: ${describe(output)}", 2, output.size)
+            assertEquals(2, output.size)
             assertTrue(output[0].startsWith(STREAM_MAGIC))
             assertTrue(output[1].startsWith(ERROR_MAGIC))
         }
+
+    @Test
+    fun `header alone rejects an oversized upload and closes the outgoing flow`() = runBlocking {
+        val output = Collections.synchronizedList(mutableListOf<ByteArray>())
+        val context = cacheDirContext()
+        val halfClosed = CompletableDeferred<Unit>()
+        val manager = FileManager(context, "size-limit", scriptedSession(
+            listOf(uploadRequest("/unused", OVERSIZE_DECLARED_BYTES)), 2, output, halfClosed = halfClosed
+        ))
+        withTimeout(TEST_TIMEOUT_MS) { manager.run() }
+        assertTrue("final error did not half-close the RPC", halfClosed.isCompleted)
+        assertTrue(output[1].startsWith(ERROR_MAGIC))
+        assertTrue(output[1].toString(Charsets.UTF_8).contains("100MiB"))
+        assertTrue(context.cacheDir.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `an unresponsive peer cannot retain the file session after a fatal error`() = runBlocking {
+        val output = mutableListOf<ByteArray>()
+        val manager = FileManager(cacheDirContext(), "unresponsive", { outgoing ->
+            channelFlow {
+                launch { outgoing.collect { output += it.data.toByteArray() } }
+                send(dataFrame(uploadRequest("/unused", OVERSIZE_DECLARED_BYTES)))
+                awaitCancellation()
+            }
+        })
+        withTimeout(10_000) { manager.run() }
+        assertEquals(2, output.size)
+        assertTrue(output.last().startsWith(ERROR_MAGIC))
+    }
+
+    @Test
+    fun `a complete upload at the hard limit can be saved`() = runBlocking {
+        val block = ByteArray(1024 * 1024) { 42 }
+        val target = File(temporaryFolder.root, "at-limit.bin")
+        val frames = listOf(uploadRequest(target.path, UploadSession.MAX_UPLOAD_BYTES)) +
+            List((UploadSession.MAX_UPLOAD_BYTES / block.size).toInt()) { block }
+        val output = Collections.synchronizedList(mutableListOf<ByteArray>())
+        val manager = FileManager(cacheDirContext(), "at-limit", scriptedSession(frames, 2, output),
+            uploads = hostUploadWriter())
+        withTimeout(TEST_TIMEOUT_MS * 3) { manager.run() }
+        assertArrayEquals(COMPLETE_MAGIC, output[1])
+        assertEquals(UploadSession.MAX_UPLOAD_BYTES, target.length())
+    }
 
     @Test
     fun `delayed residual opcodes never reopen an aborted file session`() = runBlocking {
@@ -200,7 +277,7 @@ class FileManagerUploadAbortTest {
                 output = output,
                 delayBeforeResidualMillis = 3_100
             ),
-            downloadSourceOverride = source
+            downloads = source
         )
 
         withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -231,7 +308,8 @@ class FileManagerUploadAbortTest {
                     expectedOutputFrames = 2,
                     output = output
                 ),
-                downloadSourceOverride = MapDownloadSource(emptyMap())
+                downloads = MapDownloadSource(emptyMap()),
+                uploads = hostUploadWriter()
             )
 
             withTimeout(TEST_TIMEOUT_MS) { manager.run() }
@@ -262,7 +340,8 @@ class FileManagerUploadAbortTest {
         frames: List<ByteArray>,
         expectedOutputFrames: Int,
         output: MutableList<ByteArray>,
-        delayBeforeResidualMillis: Long = 0
+        delayBeforeResidualMillis: Long = 0,
+        halfClosed: CompletableDeferred<Unit>? = null
     ): (Flow<Nezha.IOStreamData>) -> Flow<Nezha.IOStreamData> = { outgoing ->
         channelFlow {
             val outputComplete = CompletableDeferred<Unit>()
@@ -274,6 +353,7 @@ class FileManagerUploadAbortTest {
                         if (output.size >= expectedOutputFrames) outputComplete.complete(Unit)
                     }
                 }
+                halfClosed?.complete(Unit)
             }
             try {
                 frames.forEachIndexed { index, bytes ->
@@ -281,6 +361,7 @@ class FileManagerUploadAbortTest {
                     send(dataFrame(bytes))
                 }
                 withTimeout(TEST_TIMEOUT_MS) { outputComplete.await() }
+                halfClosed?.let { withTimeout(TEST_TIMEOUT_MS) { it.await() } }
                 delay(SETTLE_MS)
             } finally {
                 outputJob.cancel()
@@ -313,12 +394,10 @@ class FileManagerUploadAbortTest {
         val openedPaths: List<String> get() = synchronized(opened) { opened.toList() }
         private val opened = mutableListOf<String>()
 
-        override suspend fun size(path: String): Long? = files[path]?.size?.toLong()
-
-        override suspend fun open(path: String): InputStream? {
+        override suspend fun open(path: String): OpenedDownload? {
             val bytes = files[path] ?: return null
             synchronized(opened) { opened += path }
-            return ByteArrayInputStream(bytes)
+            return OpenedDownload(ByteArrayInputStream(bytes)) { bytes.size.toLong() }
         }
     }
 

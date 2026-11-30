@@ -21,6 +21,8 @@ import com.nezhahq.agent.mcp.fs.FsAccess
 import com.nezhahq.agent.mcp.fs.HelperFsRunner
 import com.nezhahq.agent.mcp.transport.HelperDeadline
 import com.nezhahq.agent.mcp.transport.HelperProtocol
+import com.nezhahq.agent.mcp.privileged.ScopedReadProtocol
+import com.nezhahq.agent.mcp.privileged.ScopedMutationSession
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -44,8 +46,10 @@ class HelperSession(
     private val handlers: Map<McpTaskFamily, HelperRequestHandler>,
     private val encoder: McpResultEncoder = McpResultEncoder()
 ) {
-    fun run(input: InputStream, output: OutputStream, nonce: ByteArray, lifetimeMillis: Int) {
+    fun run(input: InputStream, output: OutputStream, nonce: ByteArray, lifetimeMillis: Int,
+            scopedDownload: Boolean = false, scopedMutation: Boolean = false) {
         require(lifetimeMillis in 1..HelperProtocol.MAX_LIFETIME_MILLIS)
+        require(!scopedDownload || !scopedMutation)
         val lifetime = HelperDeadline.afterMillis(lifetimeMillis.toLong())
         val writer = HelperProtocol.Writer(output)
         var watchdog: Thread? = null
@@ -67,16 +71,34 @@ class HelperSession(
             }
             // A finite independent watchdog also covers stalled parsing, files, native startup,
             // output writes and parent/Binder failure. Control EOF has a separate read owner.
-            writer.frame(HelperProtocol.Kind.HELLO, HelperProtocol.encodeHello(hello))
+            if ((scopedDownload || scopedMutation) && (hello.uid !in setOf(0, 2000) || hello.startTimeTicks <= 0)) return
+            val advertised = when {
+                scopedDownload -> hello.copy(version = HelperProtocol.SCOPED_READ_VERSION)
+                scopedMutation -> hello.copy(version = HelperProtocol.SCOPED_MUTATION_VERSION)
+                else -> hello
+            }
+            writer.frame(HelperProtocol.Kind.HELLO, HelperProtocol.encodeHello(advertised))
             val reader = HelperProtocol.Reader(input)
+            if (scopedMutation) {
+                ScopedMutationSession(reader, writer, lifetime).run()
+                return
+            }
+            if (scopedDownload) {
+                val header = reader.header(setOf(HelperProtocol.Kind.READ_OPEN))
+                val binding = ScopedReadProtocol.decode(reader.payload(header))
+                observeControlEnd(input)
+                ScopedReadProtocol.serve(binding, writer, lifetime)
+                return
+            }
             val header = reader.header(setOf(HelperProtocol.Kind.REQUEST))
             val request = HelperProtocol.decodeRequest(reader.payload(header))
+            if (!HelperProtocol.supportsTask(request.type)) {
+                writer.frame(HelperProtocol.Kind.UNAVAILABLE, ByteArray(0))
+                return
+            }
             // Main is finished reading. This worker now exclusively owns the control input;
             // target stdin is a completely different pipe and cannot hold this EOF hostage.
-            Thread({
-                try { input.read() } catch (_: Exception) { /* Transport failure is revocation. */ }
-                isolation.terminate()
-            }, "mcp-helper-control").apply { isDaemon = true; start() }
+            observeControlEnd(input)
 
             val result = when (val parsed = McpRequestParser.parse(request.type, request.data)) {
                 is McpParseResult.Invalid -> encoder.parseFailure(request.id, request.type, parsed.issue)
@@ -124,6 +146,13 @@ class HelperSession(
             watchdog?.interrupt()
             isolation.terminate()
         }
+    }
+
+    private fun observeControlEnd(input: InputStream) {
+        Thread({
+            try { input.read() } catch (_: Exception) { /* Transport failure is revocation. */ }
+            isolation.terminate()
+        }, "mcp-helper-control").apply { isDaemon = true; start() }
     }
 
     companion object {

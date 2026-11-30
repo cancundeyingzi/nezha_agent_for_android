@@ -28,7 +28,8 @@ internal class HelperProcessCleanup(val capacity: Int = 4) {
 
     fun tryAcquire(owner: HelperLifecycleOwner? = null): Ticket? {
         if (!slots.tryAcquire()) {
-            active.take(capacity).forEach { it.retryRetained() }
+            // A ticket can finish between size() and iteration. Iterate the bounded concurrent set directly.
+            for (ticket in active) ticket.retryRetained()
             return null
         }
         val ticket = Ticket(owner)

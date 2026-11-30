@@ -9,6 +9,7 @@ object RemoteCapabilityPolicy {
         TaskTypes.COMMAND, TaskTypes.TERMINAL -> RemoteCapability.SHELL
         TaskTypes.FILE_MANAGER -> RemoteCapability.FILE_MANAGER
         TaskTypes.NAT -> RemoteCapability.NAT
+        TaskTypes.REPORT_CONFIG -> RemoteCapability.CONFIG_QUERY
         else -> null
     }
 
@@ -17,14 +18,6 @@ object RemoteCapabilityPolicy {
         capabilities: RemoteCapabilities
     ): String? {
         val required = requiredCapability(taskType) ?: return null
-        if (capabilities.isEnabled(required)) return null
-        return when (required) {
-            RemoteCapability.SHELL ->
-                "Remote shell execution is disabled on Android Agent."
-            RemoteCapability.FILE_MANAGER ->
-                "Remote file manager is disabled on Android Agent."
-            RemoteCapability.NAT ->
-                "Remote NAT is disabled on Android Agent."
-        }
+        return if (capabilities.isEnabled(required)) null else required.denialMessage
     }
 }

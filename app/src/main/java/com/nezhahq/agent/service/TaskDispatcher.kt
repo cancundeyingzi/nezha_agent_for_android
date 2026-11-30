@@ -4,8 +4,9 @@ import com.nezhahq.agent.core.mcp.McpPolicy
 import com.nezhahq.agent.core.model.RemoteCapabilities
 import com.nezhahq.agent.core.task.RemoteCapabilityPolicy
 import com.nezhahq.agent.core.task.TaskTypes
-import com.nezhahq.agent.executor.TaskExecutor
 import com.nezhahq.agent.mcp.McpSession
+import com.nezhahq.agent.mcp.transfer.TransferSession
+import com.nezhahq.agent.core.model.RemoteCapability
 import com.nezhahq.agent.util.DashboardSessionWatchdog
 import com.nezhahq.agent.util.Logger
 import java.util.concurrent.atomic.AtomicReference
@@ -17,6 +18,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import proto.Nezha.Task
 import proto.Nezha.TaskResult
@@ -29,21 +31,32 @@ import proto.Nezha.TaskResult
 internal class TaskDispatcher(
     initialCapabilities: RemoteCapabilities,
     private val createMcpSession: (CoroutineScope, () -> RemoteCapabilities) -> McpSession,
-    private val executeShortTask: suspend (Task, RemoteCapabilities) -> TaskResult = { task, capabilities ->
-        TaskExecutor.executeTask(task, capabilities = capabilities)
-    },
-    private val idleTimeoutMillis: Long = DashboardSessionWatchdog.TASK_IDLE_TIMEOUT_MS
+    private val executeShortTask: suspend (Task, RemoteCapabilities) -> TaskResult,
+    private val idleTimeoutMillis: Long = DashboardSessionWatchdog.TASK_IDLE_TIMEOUT_MS,
+    private val liveCapabilities: LiveRemoteCapabilities? = null,
+    private val reportConfig: ((Task, RemoteCapabilities) -> TaskResult)? = null
 ) {
-    private val capabilities = AtomicReference(initialCapabilities)
+    private val configuredCapabilities = AtomicReference(initialCapabilities)
     private val currentMcpSession = AtomicReference<McpSession?>()
+    private val transfers = AtomicReference<TransferSession?>()
+
+    fun capabilities(): RemoteCapabilities = liveCapabilities?.current ?: configuredCapabilities.get()
+
+    private fun revokeTransfers(previous: RemoteCapabilities, updated: RemoteCapabilities) {
+        transfers.get()?.revoke { upload ->
+            previous.mcpWorkDirectory == updated.mcpWorkDirectory && updated.mcpWorkDirectory.isNotEmpty() &&
+                updated.isEnabled(if (upload) RemoteCapability.MCP_WRITE else RemoteCapability.FILE_MANAGER)
+        }
+    }
 
     suspend fun updateCapabilities(updated: RemoteCapabilities) {
-        capabilities.set(updated)
-        currentMcpSession.get()?.revokeDisabled(updated)
+        revokeTransfers(configuredCapabilities.getAndSet(updated), updated)
+        currentMcpSession.get()?.revokeDisabled(::capabilities)
     }
 
     suspend fun run(
         openStream: (Flow<TaskResult>) -> Flow<Task>,
+        createTransfers: ((CoroutineScope) -> TransferSession)? = null,
         createStreamSessions: (CoroutineScope, SendChannel<TaskResult>) -> StreamSessionManager
     ): Unit = coroutineScope {
         val results = Channel<TaskResult>(TASK_RESULT_BUFFER_CAPACITY)
@@ -52,20 +65,31 @@ internal class TaskDispatcher(
         val streamSessions = createStreamSessions(this, results)
         val workers = List(SHORT_TASK_WORKER_COUNT) {
             launch {
-                for (task in shortTasks) results.send(executeShortTask(task, capabilities.get()))
+                for (task in shortTasks) results.send(executeShortTask(task, capabilities()))
             }
         } + List(COMMAND_WORKER_COUNT) {
             launch {
-                for (task in commands) results.send(executeShortTask(task, capabilities.get()))
+                for (task in commands) results.send(executeShortTask(task, capabilities()))
             }
         }
         var registration: McpSession? = null
+        var previous = capabilities()
+        val observation = liveCapabilities?.observeRevocations { updated ->
+            revokeTransfers(previous, updated)
+            previous = updated
+            val children = currentMcpSession.get()?.markDisabled { updated }.orEmpty()
+            if (children.isNotEmpty()) launch {
+                children.forEach(Job::cancel)
+                children.joinAll()
+            }
+        }
         try {
             consumeWithIdleRestart(
                 idleTimeoutMillis = idleTimeoutMillis,
                 streamName = "RequestTask stream",
                 onStreamStarted = { streamScope ->
-                    createMcpSession(streamScope, capabilities::get).also {
+                    transfers.set(createTransfers?.invoke(streamScope))
+                    createMcpSession(streamScope, ::capabilities).also {
                         registration = it
                         currentMcpSession.set(it)
                     }
@@ -79,6 +103,7 @@ internal class TaskDispatcher(
                         .produceIn(this)
                 },
                 onStreamStopped = {
+                    transfers.getAndSet(null)?.close()
                     registration?.let { stopped ->
                         currentMcpSession.compareAndSet(stopped, null)
                         stopped.close()
@@ -90,6 +115,7 @@ internal class TaskDispatcher(
                 route(task, shortTasks, commands, results, streamSessions, checkNotNull(registration))
             }
         } finally {
+            observation?.close()
             workers.forEach(Job::cancel)
             shortTasks.close()
             commands.close()
@@ -105,11 +131,25 @@ internal class TaskDispatcher(
         streamSessions: StreamSessionManager,
         mcp: McpSession
     ) {
+        if (task.type == TaskTypes.FS_TRANSFER) {
+            val transfer = transfers.get()
+            if (transfer != null) transfer.handle(task.data)
+            else results.send(buildFailedTaskResult(task, "File transfer unavailable"))
+            return
+        }
+        if (task.type == TaskTypes.REPORT_CONFIG) {
+            // Avoid retaining an arbitrary payload in the pending query.
+            val header = Task.newBuilder().setId(task.id).setType(task.type).build()
+            mcp.queryConfig(header.id) {
+                reportConfig?.invoke(header, capabilities()) ?: buildFailedTaskResult(header, "Configuration query unavailable")
+            }
+            return
+        }
         if (McpPolicy.family(task.type) != null) {
             mcp.handle(task)
             return
         }
-        RemoteCapabilityPolicy.denialReason(task.type, capabilities.get())?.let { reason ->
+        RemoteCapabilityPolicy.denialReason(task.type, capabilities())?.let { reason ->
             results.send(buildFailedTaskResult(task, reason))
             return
         }

@@ -25,7 +25,7 @@ class PrivilegedMetricsSnapshotTest {
             POWER_SUPPLY_POWER_NOW=8000000
         """.trimIndent()
         val snapshot = PrivilegedMetricsSnapshotParser.parse(output)!!
-        assertEquals(TrafficSnapshot(1000L, 2000L), snapshot.traffic)
+        assertEquals(TrafficSnapshot(1000L, 2000L), snapshot.traffic?.total)
         assertEquals("POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_POWER_NOW=8000000", snapshot.batteryUevent)
         assertNull(PrivilegedMetricsSnapshotParser.parse(output.substringBefore("POWER_SUPPLY_TYPE"))!!.batteryUevent)
     }
@@ -55,7 +55,7 @@ class PrivilegedMetricsSnapshotTest {
         assertEquals(Triple(0.34, 0.28, 0.22), snapshot.loadAverage)
         assertEquals(321L, snapshot.processCount)
         assertEquals(Pair(12L, 0L), snapshot.connectionCounts)
-        assertEquals(TrafficSnapshot(1000L, 2000L), snapshot.traffic)
+        assertEquals(TrafficSnapshot(1000L, 2000L), snapshot.traffic?.total)
     }
 
     @Test

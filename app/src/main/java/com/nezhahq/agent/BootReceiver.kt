@@ -21,7 +21,6 @@ import kotlin.concurrent.thread
  * ## 注意事项
  * - BOOT_COMPLETED 是 Android 8.0+ 豁免列表中的隐式广播，可正常接收。
  * - android:exported="false" 防止第三方 App 伪造广播触发服务。
- * - 使用 [ContextCompat.startForegroundService] 兼容 Android O 以上前台服务要求。
  */
 class BootReceiver : BroadcastReceiver() {
 
@@ -72,6 +71,8 @@ class BootReceiver : BroadcastReceiver() {
         }
 
         Logger.i("BootReceiver: 收到系统启动广播，正在自动恢复探针后台服务...")
-        AgentService.startOrReload(context)
+        if (!AgentService.startOrReload(context)) {
+            Logger.i("BootReceiver: 探针自动启动请求未被接受。")
+        }
     }
 }

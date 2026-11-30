@@ -17,6 +17,7 @@ import com.nezhahq.agent.ui.main.MainUiState
 import com.nezhahq.agent.ui.main.RunControlController
 import com.nezhahq.agent.ui.main.SimulatorController
 import com.nezhahq.agent.ui.main.UiConfigurationCoordinator
+import com.nezhahq.agent.util.privateMcpWorkspace
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -25,10 +26,12 @@ import kotlinx.coroutines.flow.stateIn
 /** Assembles feature controllers, projects immutable state, and forwards explicit UI events. */
 class MainViewModel(application: Application, repository: ConfigRepository) : ViewModel() {
     private val container = application.appContainer
+    private val prepareMcpWorkspace = { privateMcpWorkspace(application, create = true).absolutePath }
     private val uiEvents = UiEvents()
     val events = uiEvents.flow
     private val platform = AndroidMainPlatform(application, uiEvents)
-    private val configuration = UiConfigurationCoordinator(viewModelScope, repository, container.configurationReadiness, uiEvents)
+    private val configuration = UiConfigurationCoordinator(viewModelScope, repository, container.configurationReadiness, uiEvents,
+        resets = container.configurationReset)
     private val run = RunControlController(configuration, platform, uiEvents, viewModelScope)
     private val connection = ConnectionSettingsController(configuration, platform, uiEvents, run::invalidateStart)
     private val simulator = SimulatorController(configuration, container.simulatorSessions, uiEvents)
@@ -39,6 +42,7 @@ class MainViewModel(application: Application, repository: ConfigRepository) : Vi
             configuration, connection, run, simulator, diagnostics ->
         MainUiState(configuration, connection, run, simulator, diagnostics)
     }.combine(container.connectionState.connectionState) { state, grpc -> state.copy(grpcConnectionState = grpc) }
+        .combine(container.agentLifecycle.state) { state, stop -> state.copy(run = state.run.copy(stop = stop)) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, MainUiState(configuration.state.value,
             connection.state.value, run.state.value, simulator.state.value, diagnostics.state.value,
             container.connectionState.connectionState.value))
@@ -63,9 +67,9 @@ class MainViewModel(application: Application, repository: ConfigRepository) : Vi
     fun setKeepAliveAudio(enabled: Boolean) = run.keepAliveAudioChanged(enabled)
     fun setFloatWindow(enabled: Boolean) = run.floatWindowChanged(enabled)
     fun setVpnTraffic(enabled: Boolean) = run.vpnTrafficChanged(enabled)
-    fun toggleRemoteCommand(enabled: Boolean) = run.capabilityChanged(RemoteCapability.SHELL, enabled)
-    fun toggleRemoteFileManager(enabled: Boolean) = run.capabilityChanged(RemoteCapability.FILE_MANAGER, enabled)
-    fun toggleRemoteNat(enabled: Boolean) = run.capabilityChanged(RemoteCapability.NAT, enabled)
+    fun setRemoteCapability(capability: RemoteCapability, enabled: Boolean) = run.capabilityChanged(capability, enabled)
+    fun saveMcpWorkDirectory(directory: String) = configuration.saveMcpWorkDirectory { directory }
+    fun usePrivateMcpDirectory() = configuration.saveMcpWorkDirectory(prepareMcpWorkspace)
 
     fun onSimulatorServerChanged(value: String) = simulator.serverChanged(value)
     fun onSimulatorPortChanged(value: String) = simulator.portChanged(value)
@@ -81,17 +85,15 @@ class MainViewModel(application: Application, repository: ConfigRepository) : Vi
 
     fun retryConfigurationStorage() { run.invalidateStart(); configuration.retry() }
     fun resetConfigurationStorage() {
-        val simulatorReset = simulator.captureConfigurationReset()
-        configuration.reset(onResetSnapshotApplied = { simulator.configurationResetApplied(simulatorReset) }) {
-            run.stop()
+        configuration.reset {
             run.resetUi()
             connection.clearStatus()
-            simulator.requestStop(simulatorReset.sessionId)
         }
     }
 
     override fun onCleared() {
         run.invalidateStart()
+        configuration.close()
         simulator.onCleared()
         // LocalDiagnostics and pending native cleanup belong to AppContainer. The running agent
         // service has its own lifecycle and continues after the Activity is finished.

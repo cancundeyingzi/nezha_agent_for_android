@@ -700,26 +700,10 @@ class AgentConfigCommandProcessorTest {
 
     @Test
     fun pendingReloadAbsorbsCapabilityRefreshRegardlessOfOrder() {
-        val reloadThenRefresh = PendingApplyMode().apply {
-            record(ConfigApplyMode.RELOAD)
-            record(ConfigApplyMode.CAPABILITIES_ONLY)
-        }
-        val refreshThenReload = PendingApplyMode().apply {
-            record(ConfigApplyMode.CAPABILITIES_ONLY)
-            record(ConfigApplyMode.RELOAD)
-        }
-
-        assertEquals(ConfigApplyMode.RELOAD, reloadThenRefresh.take())
-        assertEquals(ConfigApplyMode.RELOAD, refreshThenReload.take())
-    }
-
-    @Test
-    fun pendingModeIsConsumedExactlyOnce() {
-        val pending = PendingApplyMode()
-        pending.record(ConfigApplyMode.CAPABILITIES_ONLY)
-
-        assertEquals(ConfigApplyMode.CAPABILITIES_ONLY, pending.take())
-        assertNull(pending.take())
+        val reload = ConfigApplyMode.RELOAD
+        val refresh = ConfigApplyMode.CAPABILITIES_ONLY
+        assertEquals(reload, reload.merge(refresh))
+        assertEquals(reload, refresh.merge(reload))
     }
 
     private fun processor(

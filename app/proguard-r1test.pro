@@ -51,14 +51,129 @@
 -keep,allowobfuscation class com.nezhahq.agent.util.LegacyConfigurationOperations { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.LegacyPlaintextConfiguration { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.executor.FileManager { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.PrivilegedFileShell { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.PrivilegedFileShell$DefaultImpls { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.DownloadFileSource { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.DownloadFileSource$DefaultImpls { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.ShellDownloadSource { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.util.CommandInputStream { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.util.CommandInputStreamKt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.UploadTargetWriter { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.UploadTargetWriterKt { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.TerminalShell { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.ProcessTerminalShell { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalPrivilege { public *; }
+-keep,allowobfuscation interface com.nezhahq.agent.executor.TerminalProcessExitProof { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalShellKt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalSessionOwner { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalShutdownPendingException { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.LegacyProcessMainKt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalIdentity { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.executor.TerminalProtocolKt { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.ShellBackendPolicy { public *; }
 # Exact cross-APK ABI used by the file and runtime cancellation regressions.
+-keep,allowobfuscation class com.nezhahq.agent.executor.TaskExecutor {
+    public static ** INSTANCE;
+    public *** executeTask*(...);
+}
 -keep,allowobfuscation class com.nezhahq.agent.util.IsolatedShellCommandKt { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.util.ShellCommandResult { public *; }
 -keep,allowobfuscation interface com.nezhahq.agent.grpc.GrpcConnection { public *; }
 -keep,allowobfuscation enum com.nezhahq.agent.grpc.GrpcTransportMode { *; }
+# Exact constructor used to inject controlled DNS into the real runtime cancellation regression.
+-keep,allowobfuscation class com.nezhahq.agent.util.TcpConnector { public <init>(...); }
+# Cross-APK calls from the blocked GPU handshake, stop and UI sampling regression.
+-keep,allowobfuscation class com.nezhahq.agent.collector.GpuHardwareInfoCache {
+    public <init>(kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0,long,int,kotlin.jvm.internal.DefaultConstructorMarker);
+    public kotlin.Pair getCachedInfo();
+    public java.lang.Object awaitName(kotlin.coroutines.Continuation);
+}
+-keep,allowobfuscation class com.nezhahq.agent.collector.GpuCollector {
+    public <init>(kotlin.jvm.functions.Function0,long,com.nezhahq.agent.collector.GpuHardwareInfoCache,int,kotlin.jvm.internal.DefaultConstructorMarker);
+}
+-keep,allowobfuscation class com.nezhahq.agent.ui.main.AndroidInstantSampler {
+    public <init>(android.content.Context,com.nezhahq.agent.collector.GpuHardwareInfoCache);
+    public java.lang.Object sample(kotlin.coroutines.Continuation);
+}
 
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.ApplicationHelperLauncher { public *; }
+# Wire types used directly by the optimized helper and scoped shell-UID device regressions.
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol {
+    public static ** INSTANCE;
+    public byte[] nonce();
+    public java.lang.String nonceArgument(byte[]);
+    public ** decodeHello(byte[]);
+    public byte[] encodeRequest(...);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Reader {
+    public <init>(java.io.InputStream);
+    public ** header(java.util.Set);
+    public byte[] payload(...);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Writer {
+    public <init>(java.io.OutputStream);
+    public void frame(...);
+}
+-keep,allowobfuscation enum com.nezhahq.agent.mcp.transport.HelperProtocol$Kind { public static ** *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Request { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Header { public ** getKind(); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProtocol$Hello {
+    public boolean verified(...);
+    public static boolean verified$default(...);
+    public long getStartTimeTicks();
+}
+-keep,allowobfuscation interface com.nezhahq.agent.mcp.transport.HelperProcessLease { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperProcessLease$DefaultImpls { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedReadProtocol {
+    public static ** INSTANCE;
+    public byte[] encode(...);
+    public java.lang.String error(byte);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedReadProtocol$Binding { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol {
+    public static ** INSTANCE;
+    public byte[] encode(...);
+    public ** failure(...);
+    public byte[] encodePin(...);
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol$Open { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol$Stage { public <init>(...); }
+-keep,allowobfuscation enum com.nezhahq.agent.mcp.privileged.ScopedMutationProtocol$Operation { public static ** *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.WorkspaceRootSender { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceMutationPin { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedWorkspaceMutations {
+    public <init>(...);
+    public ** upload(...);
+    public ** delete(...);
+}
+-keep,allowobfuscation interface com.nezhahq.agent.mcp.transport.HelperLauncher { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceRootPin {
+    public java.lang.String getPath();
+    public long getDevice();
+    public long getInode();
+    public long getMountId();
+    public android.os.ParcelFileDescriptor duplicateDescriptor();
+    public void verifyLocation();
+    public void close();
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceTransferredRoot {
+    public static ** Companion;
+    public void close();
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceTransferredRoot$Companion { public ** take(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFiles$Companion { public int deletePinned(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceMutationPin {
+    public ** getRoot();
+    public long getTargetDevice();
+    public long getTargetInode();
+    public int getTargetUid();
+    public void close();
+}
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFiles { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceDownload { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceUpload { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceReceipt { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFailure { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.McpHelperTransport { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperLifecycleOwner { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperDeadline { public *; }
@@ -69,6 +184,10 @@
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.OwnedMcpResult { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperBackend { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.transport.HelperFailure { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transfer.TransferSession { public *; }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.transfer.TransferTimeouts { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.R2WorkspaceAccess { public <init>(...); }
+-keep,allowobfuscation class com.nezhahq.agent.mcp.workspace.WorkspaceFiles { public <init>(...); }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedGateway** { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedService { public *; }
 -keep,allowobfuscation class com.nezhahq.agent.mcp.privileged.PrivilegedHelperAuthority { public *; }
@@ -77,7 +196,16 @@
 # Exact immutable state getters used by AndroidLifecycleRegressionTest.
 -keep,allowobfuscation class com.nezhahq.agent.ui.main.MainUiState {
     public com.nezhahq.agent.ui.main.UiConfigurationState getConfiguration();
+    public com.nezhahq.agent.ui.main.RunControlState getRun();
 }
+-keep,allowobfuscation class com.nezhahq.agent.ui.main.RunControlState {
+    public com.nezhahq.agent.service.AgentStopState getStop();
+}
+-keep,allowobfuscation class com.nezhahq.agent.service.AgentStopState {
+    public com.nezhahq.agent.service.AgentStopPhase getPhase();
+    public boolean getBlocksStart();
+}
+-keep,allowobfuscation enum com.nezhahq.agent.service.AgentStopPhase { *; }
 -keep,allowobfuscation class com.nezhahq.agent.ui.main.UiConfigurationState {
     public boolean getLoading();
     public com.nezhahq.agent.ui.main.ConnectionFields getConnection();
