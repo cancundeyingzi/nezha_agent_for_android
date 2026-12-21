@@ -1,1684 +1,509 @@
-// ==UserScript==
-// @name         Nezha Detail Enhancer: 1 小时 + 网速中线 + 在线月卡
-// @namespace    https://nz.ccdyz.top/
-// @version      0.5.0
-// @description  为 Nezha 详情页增加“1 小时”伪历史视图、网速图中间刻度线，并在“在线”页增加 1 年 / 3 年 / 10 年周期（大周期按月汇总）。
-// @match        https://nz.ccdyz.top/*
-// @run-at       document-start
-// @grant        none
-// ==/UserScript==
+<meta name="referrer" content="no-referrer">
 
-(() => {
-  "use strict";
-
-  const HOUR_MS = 60 * 60 * 1000;
-  // 在“1 小时”请求中保留完整 1d 原始响应：切回“1 天”无需再次等待网络。
-  const DAY_CACHE_TTL_MS = 5 * 60 * 1000;
-  const DAY_CACHE_CAP = 40;
-  const DAY_MS = 24 * 60 * 60 * 1000;
-  const ENHANCE_ATTR = "data-nezha-detail-enhancer";
-  const HOUR_TAB_ATTR = "data-nezha-hour-tab";
-  const MIDLINE_ATTR = "data-nezha-net-midline";
-  const MIDLABEL_ATTR = "data-nezha-net-midlabel";
-  const ONLINE_DAYS_ATTR = "data-nezha-online-days";
-  const ONLINE_ACTIVE_ATTR = "data-nezha-online-active";
-  const ONLINE_CARRIER_ATTR = "data-nezha-online-carrier";
-  const ONLINE_LOCKED_ATTR = "data-nezha-online-locked";
-  const MONTH_GRID_ATTR = "data-nezha-online-month-grid";
-  const NATIVE_PERIOD_LABELS = ["实时", "1 天", "7 天", "30 天"];
-  const HOUR_LABEL = "1 小时";
-
-  // 在线页原生只有 1 / 7 / 30 天；这里追加长周期，单位仍是“天”。
-  const ONLINE_NATIVE_LABELS = { "1 天": 1, "7 天": 7, "30 天": 30 };
-  const ONLINE_OPTIONS = [
-    { days: 365, label: "1 年" },
-    { days: 1095, label: "3 年" },
-    { days: 3650, label: "10 年" }
-  ];
-
-  // 超过该天数改用“月卡”展示，并把交给 React 的明细截断，避免渲染上千个日卡。
-  const ONLINE_MONTH_THRESHOLD = 60;
-  const ONLINE_DETAIL_DAYS = 30;
-
-  const DEBUG = false;
-
-  const state = {
-    hourMode: false,
-    suppressNativeReset: false,
-    // 历史图切换：序列号用于取消尚未完成的旧切换
-    periodSwitchId: 0,
-    periodTarget: null,
-    periodServerId: null,
-    syntheticPeriodClick: false,
-    oneDayMetricsStarted: 0,
-    oneDayMetricsDelivered: 0,
-    dayRawCache: new Map(),
-    // 与 TanStack Query 的 1d 缓存对应的完整原始时间序列（不带一小时裁剪）。
-    dayQueryFullPoints: new Map(),
-    metricQueryClient: null,
-    dayRestoreUntil: 0,
-    enhanceFrame: 0,
-    clickListenerInstalled: false,
-    observerStarted: false,
-    fetchPatched: false,
-
-    // 在线页自定义周期（365 / 1095 / 3650），null 表示使用原生周期
-    onlineDays: null,
-    // 为触发 React 重新请求而点击的原生 tab，只能是 1 或 7
-    onlineCarrier: null,
-    onlineMaxDays: null,
-    onlineLocked: false,
-    onlineServerId: null,
-    onlineData: null,
-    monthRenderedFor: 0,
-    syntheticClick: false
+<script>
+  window.TrafficScriptConfig = {
+    showTrafficStats: true,    // 显示流量统计
+    insertAfter: true,         // 如果开启总流量卡片, 放置在总流量卡片后面
+    interval: 60000,           // 60秒刷新缓存, 单位毫秒
+    toggleInterval: 0,      // 4秒切换流量进度条右上角内容, 0秒不切换, 单位毫秒
+    duration: 500,             // 缓进缓出切换时间, 单位毫秒
+    enableLog: false           // 开启日志
   };
-
-  const log = (...args) => {
-    if (DEBUG) console.log("[Nezha Detail Enhancer]", ...args);
-  };
-
-  const warn = (...args) => {
-    console.warn("[Nezha Detail Enhancer]", ...args);
-  };
-
-  const normalizeText = (value) => (value || "").replace(/\s+/g, " ").trim();
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const isFiniteNumber = (value) => Number.isFinite(Number(value));
-
-  function patchFetch() {
-    if (state.fetchPatched || window.__nezhaDetailEnhancerFetchPatched) return;
-    if (typeof window.fetch !== "function") return;
-
-    const originalFetch = window.fetch.bind(window);
-
-    window.fetch = async function enhancedFetch(input, init) {
-      // 在线历史：自定义长周期需要改写 days 参数（后端上限 3650，超过后台保留天数会被裁剪）
-      const onlineUrl = resolveOnlineHistoryUrl(input);
-      const metricsUrl = getRequestUrl(input);
-      const isOneDayMetrics = metricsUrl && shouldFilterMetricsResponse(metricsUrl) &&
-        (!init || !init.method || String(init.method).toUpperCase() === "GET") &&
-        (!input || !input.method || String(input.method).toUpperCase() === "GET");
-      const metricsKey = isOneDayMetrics ? metricsCacheKey(metricsUrl) : "";
-      if (isOneDayMetrics) {
-        state.oneDayMetricsStarted++;
-
-        // “一小时”显示的是裁剪后的 1d 数据，但完整数据已经在内存中。
-        // 切回“一天”时直接给 React 完整响应，避免因网络 / TSDB 延迟仍显示一小时。
-        if (!state.hourMode && (state.periodTarget === "day" || Date.now() < state.dayRestoreUntil)) {
-          const cached = readDayMetricsCache(metricsKey);
-          if (cached) {
-            state.oneDayMetricsDelivered++;
-            log("instant day cache hit", metricsKey);
-            return cachedResponse(cached);
-          }
-        }
-      }
-      if (onlineUrl && state.onlineDays) {
-        const targetId = getServerIdFromUrl(onlineUrl);
-
-        // 已经切到另一台服务器：丢弃上一个节点的自定义周期，按原生请求走
-        if (
-          targetId !== null &&
-          state.onlineServerId !== null &&
-          targetId !== state.onlineServerId
-        ) {
-          resetOnlineState();
-          return originalFetch(input, init);
-        }
-
-        try {
-          const rewritten = new URL(onlineUrl.toString());
-          rewritten.searchParams.set("days", String(state.onlineDays));
-          const response = await originalFetch(rewritten.toString(), init);
-          return await buildOnlineHistoryResponse(response);
-        } catch (error) {
-          warn("获取自定义在线周期失败，已回退原始请求。", error);
-          return originalFetch(input, init);
-        }
-      }
-
-      const response = await originalFetch(input, init);
-
-      try {
-        if (onlineUrl) {
-          rememberOnlineServerId(onlineUrl);
-          return await buildOnlineHistoryResponse(response);
-        }
-
-        if (!isOneDayMetrics || !response.ok) return response;
-
-        // 无论 1 小时 / 1 天，都先缓存完整数据，绝不保存过滤后的响应。
-        // 过滤要以响应交付时的模式为准，防止在途旧请求覆盖新模式。
-        const rawPayload = await response.clone().json();
-        cacheFullDayMetrics(metricsKey, rawPayload, response);
-        state.oneDayMetricsDelivered++;
-        if (!state.hourMode) return response;
-
-        return await buildFilteredHourResponse(response, rawPayload);
-      } catch (error) {
-        warn("处理 1d metrics 响应失败，已回退原始响应。", error);
-        return response;
-      }
-    };
-
-    Object.defineProperty(window, "__nezhaDetailEnhancerFetchPatched", {
-      value: true,
-      configurable: false,
-      enumerable: false,
-      writable: false
-    });
-
-    state.fetchPatched = true;
-    log("fetch patched");
-  }
-
-  function getRequestUrl(input) {
-    try {
-      const rawUrl =
-        typeof input === "string"
-          ? input
-          : input && typeof input === "object" && "url" in input
-            ? input.url
-            : String(input || "");
-
-      if (!rawUrl) return null;
-      return new URL(rawUrl, window.location.href);
-    } catch {
-      return null;
-    }
-  }
-
-  function shouldFilterMetricsResponse(url) {
-    return (
-      url.origin === window.location.origin &&
-      /^\/api\/v1\/server\/\d+\/metrics$/.test(url.pathname) &&
-      url.searchParams.get("period") === "1d"
-    );
-  }
-
-  function resolveOnlineHistoryUrl(input) {
-    const url = getRequestUrl(input);
-    if (!url || url.origin !== window.location.origin) return null;
-    if (!/^\/api\/v1\/server\/\d+\/online-history$/.test(url.pathname)) return null;
-
-    const currentId = getServerIdFromPath();
-    const targetId = getServerIdFromUrl(url);
-    if (currentId !== null && targetId !== null && currentId !== targetId) return null;
-
-    return url;
-  }
-
-  function getServerIdFromUrl(url) {
-    const match = String(url && url.pathname).match(/^\/api\/v1\/server\/(\d+)\//);
-    return match ? Number(match[1]) : null;
-  }
-
-  function getServerIdFromPath() {
-    const match = String(window.location.pathname).match(/^\/server\/(\d+)/);
-    return match ? Number(match[1]) : null;
-  }
-
-  function rememberOnlineServerId(url) {
-    const id = getServerIdFromUrl(url);
-    if (id !== null) state.onlineServerId = id;
-  }
-
-  function metricsCacheKey(url) {
-    const canonical = new URL(url.toString());
-    canonical.searchParams.sort();
-    return canonical.pathname + "?" + canonical.searchParams.toString();
-  }
-
-  function cacheFullDayMetrics(key, payload, response) {
-    if (!key || !payload || !payload.data || !Array.isArray(payload.data.data_points)) return;
-    const headers = new Headers(response.headers);
-    headers.set("content-type", "application/json; charset=utf-8");
-    headers.delete("content-length");
-    headers.delete("content-encoding");
-    // 与原响应隔离，之后只按模式生成新的响应，不允许修改缓存本身。
-    const item = {
-      body: JSON.stringify(payload),
-      headers: [...headers.entries()],
-      status: response.status,
-      statusText: response.statusText,
-      savedAt: Date.now()
-    };
-    state.dayRawCache.delete(key);
-    state.dayRawCache.set(key, item);
-    state.dayQueryFullPoints.set(key, payload.data.data_points);
-    while (state.dayRawCache.size > DAY_CACHE_CAP) {
-      const oldestKey = state.dayRawCache.keys().next().value;
-      state.dayRawCache.delete(oldestKey);
-      state.dayQueryFullPoints.delete(oldestKey);
-    }
-  }
-
-  function readDayMetricsCache(key) {
-    const item = state.dayRawCache.get(key);
-    if (!item) return null;
-    if (Date.now() - item.savedAt > DAY_CACHE_TTL_MS) {
-      state.dayRawCache.delete(key);
-      return null;
-    }
-    return item;
-  }
-
-  function cachedResponse(item) {
-    return new Response(item.body, {
-      status: item.status,
-      statusText: item.statusText,
-      headers: new Headers(item.headers)
-    });
-  }
-
-  async function buildFilteredHourResponse(response, sourcePayload) {
-    // clone：过滤一小时数据不会破坏原始缓存中的 24 小时数据。
-    const data = structuredClone(sourcePayload);
-    const points = data && data.data && data.data.data_points;
-
-    if (!Array.isArray(points) || points.length === 0) {
-      return response;
-    }
-
-    const latestTs = points.reduce((latest, point) => {
-      const ts = Number(point && point.ts);
-      return Number.isFinite(ts) && ts > latest ? ts : latest;
-    }, 0);
-
-    if (!latestTs) return response;
-
-    const cutoff = latestTs - HOUR_MS;
-    data.data.data_points = points.filter((point) => Number(point && point.ts) >= cutoff);
-    // 解析/序列化可能跨越模式切换，届时必须交付完整原始响应。
-    if (!state.hourMode) return response;
-
-    const headers = new Headers(response.headers);
-    headers.set("content-type", "application/json; charset=utf-8");
-    headers.delete("content-length");
-    headers.delete("content-encoding");
-
-    log("filtered metrics response", {
-      before: points.length,
-      after: data.data.data_points.length
-    });
-
-    return new Response(JSON.stringify(data), {
-      status: response.status,
-      statusText: response.statusText,
-      headers: headers
-    });
-  }
-
-  /**
-   * 在线历史的响应处理：
-   * 1) 记录完整 daily（月卡要按自然月聚合，必须用全量数据）；
-   * 2) 大周期把 daily / periods 截断到最近 30 天再交给 React，避免上千个日卡；
-   * 3) 记录 max_days，后台保留天数不足时把按钮标灰。
-   */
-  async function buildOnlineHistoryResponse(response) {
-    const payload = await response.clone().json().catch(() => null);
-
-    if (!payload) return response;
-
-    if (payload.error) {
-      const message = String(payload.error);
-      if (message.includes("only 1d") || /unauthorized/i.test(message)) {
-        state.onlineLocked = true;
-        state.onlineDays = null;
-        state.onlineCarrier = null;
-      }
-      scheduleEnhance();
-      return response;
-    }
-
-    const data = payload.data;
-    if (!data || !Array.isArray(data.daily)) return response;
-
-    const days = Number(data.days) || 0;
-    const maxDays = Number(data.max_days);
-
-    // 后台把窗口裁剪到 max_days：以它为准，超出范围的按钮标灰并说明原因
-    if (Number.isFinite(maxDays) && maxDays > 0) {
-      state.onlineMaxDays = maxDays;
-    } else if (days > 0) {
-      state.onlineMaxDays = Math.max(days, state.onlineMaxDays || 0);
-    }
-    state.onlineLocked = false;
-
-    const windowStart = Date.parse(data.window_start);
-    const windowEnd = Date.parse(data.window_end);
-
-    state.onlineData = {
-      days: days,
-      maxDays: state.onlineMaxDays,
-      windowStart: Number.isFinite(windowStart) ? windowStart : 0,
-      windowEnd: Number.isFinite(windowEnd) ? windowEnd : 0,
-      tzOffset: Number(data.tz_offset) || 0,
-      daily: data.daily.map((item) => ({
-        date: String((item && item.date) || ""),
-        seconds: Number(item && item.online_seconds) || 0
-      })),
-      monthKey: Date.now()
-    };
-    state.monthRenderedFor = 0;
-
-    if (days > ONLINE_MONTH_THRESHOLD) {
-      data.daily = data.daily.slice(-ONLINE_DETAIL_DAYS);
-
-      if (Array.isArray(data.periods) && Number.isFinite(windowEnd)) {
-        const cutoff = windowEnd - ONLINE_DETAIL_DAYS * DAY_MS;
-        data.periods = data.periods.filter((period) => {
-          const end = Date.parse((period && (period.end || period.start)) || "");
-          return Number.isFinite(end) && end >= cutoff;
-        });
-      }
-    }
-
-    const headers = new Headers(response.headers);
-    headers.set("content-type", "application/json; charset=utf-8");
-    headers.delete("content-length");
-    headers.delete("content-encoding");
-
-    scheduleEnhance();
-
-    return new Response(JSON.stringify(payload), {
-      status: response.status,
-      statusText: response.statusText,
-      headers: headers
-    });
-  }
-
-  function ensureStyles() {
-    if (document.getElementById("nezha-detail-enhancer-style")) return;
-
-    const style = document.createElement("style");
-    style.id = "nezha-detail-enhancer-style";
-    style.textContent =
-      "\n[" + HOUR_TAB_ATTR + "] {\n" +
-      "  user-select: none;\n" +
-      "}\n" +
-      "\n[" + HOUR_TAB_ATTR + "][data-nezha-hour-active=\"true\"] {\n" +
-      "  color: hsl(var(--foreground)) !important;\n" +
-      "}\n" +
-      "\n[" + HOUR_TAB_ATTR + "][data-nezha-hour-active=\"false\"],\n" +
-      ".nezha-hour-native-muted {\n" +
-      "  color: hsl(var(--muted-foreground)) !important;\n" +
-      "}\n" +
-      "\n[" + HOUR_TAB_ATTR + "][data-nezha-hour-active=\"false\"]:hover {\n" +
-      "  color: hsl(var(--foreground)) !important;\n" +
-      "}\n" +
-      "\n[" + ONLINE_DAYS_ATTR + "] {\n" +
-      "  user-select: none;\n" +
-      "}\n" +
-      "\n[" + ONLINE_DAYS_ATTR + "][" + ONLINE_ACTIVE_ATTR + "=\"true\"] {\n" +
-      "  color: hsl(var(--foreground)) !important;\n" +
-      "}\n" +
-      "\n[" + ONLINE_CARRIER_ATTR + "=\"true\"] {\n" +
-      "  color: hsl(var(--muted-foreground)) !important;\n" +
-      "}\n" +
-      "\n[" + ONLINE_DAYS_ATTR + "][" + ONLINE_LOCKED_ATTR + "=\"true\"] {\n" +
-      "  cursor: not-allowed !important;\n" +
-      "  opacity: 0.4;\n" +
-      "  filter: grayscale(1);\n" +
-      "}\n";
-
-    (document.head || document.documentElement).appendChild(style);
-  }
-
-  function installClickListener() {
-    if (state.clickListenerInstalled) return;
-
-    document.addEventListener(
-      "click",
-      (event) => {
-        const target = event.target;
-        if (!target || !target.closest) return;
-
-        // 1) 在线页：脚本注入的 1 年 / 3 年 / 10 年
-        const customDay = target.closest("[" + ONLINE_DAYS_ATTR + "]");
-        if (customDay) {
-          event.preventDefault();
-          event.stopPropagation();
-
-          if (customDay.getAttribute(ONLINE_LOCKED_ATTR) === "true") return;
-
-          activateOnlineCustomDays(Number(customDay.getAttribute(ONLINE_DAYS_ATTR)));
-          return;
-        }
-
-        // 2) 在线页：原生 1 / 7 / 30 天
-        const onlineNativeDay = target.closest(
-          '[data-testid="days-selector"] > div:not([' + ONLINE_DAYS_ATTR + "])"
-        );
-        if (onlineNativeDay) {
-          if (state.syntheticClick) return;
-          handleNativeOnlineDayClick(event, onlineNativeDay);
-          return;
-        }
-
-        const periodButton =
-          target.closest && target.closest("div[class*='rounded-full']")
-            ? target.closest("div[class*='rounded-full']")
-            : null;
-
-        if (!periodButton) return;
-
-        if (periodButton.hasAttribute(HOUR_TAB_ATTR)) {
-          event.preventDefault();
-          event.stopPropagation();
-          activateHourPeriod();
-          return;
-        }
-
-        const label = normalizeText(periodButton.textContent);
-        if (NATIVE_PERIOD_LABELS.includes(label)) {
-          // 自己发送的原生点击由切换流程控制，不能反过来取消自己。
-          if (state.syntheticPeriodClick || state.suppressNativeReset) return;
-          if (isDisabledPeriodButton(periodButton)) return;
-
-          if (label === "1 天" && (state.hourMode || state.periodTarget === "hour")) {
-            event.preventDefault();
-            event.stopPropagation();
-            activateNativeDayPeriod();
-            return;
-          }
-
-          // 用户手动改选其它原生周期时，取消所有在途的异步桥接动作。
-          state.periodSwitchId++;
-          state.periodTarget = null;
-          if (state.hourMode) {
-            // 离开一小时视图时，先修正 1d 的 Query 缓存。
-            restoreFullDayQueryCache();
-          }
-          state.hourMode = false;
-          scheduleEnhance();
-          scheduleDelayedEnhance();
-        }
-      },
-      true
-    );
-
-    state.clickListenerInstalled = true;
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 在线页长周期
-   * ------------------------------------------------------------------ */
-
-  function findOnlineDaysSelector() {
-    const byTestId = document.querySelector('[data-testid="days-selector"]');
-    if (byTestId) return byTestId;
-
-    const candidates = Array.from(document.querySelectorAll("div[class*='rounded-full']"));
-    return (
-      candidates.find((element) => {
-        const className = String(element.getAttribute("class") || "");
-        if (!className.includes("bg-muted")) return false;
-
-        const text = normalizeText(element.textContent);
-        return (
-          text.includes("1 天") &&
-          text.includes("7 天") &&
-          text.includes("30 天") &&
-          !text.includes("实时")
-        );
-      }) || null
-    );
-  }
-
-  function findOnlineNativeOptions(container) {
-    const map = new Map();
-    if (!container) return map;
-
-    Array.from(container.children).forEach((element) => {
-      if (!element || element.nodeType !== 1) return;
-      if (element.hasAttribute(ONLINE_DAYS_ATTR)) return;
-
-      const days = ONLINE_NATIVE_LABELS[normalizeText(element.textContent)];
-      if (days) map.set(days, element);
-    });
-
-    return map;
-  }
-
-  function isDisabledPeriodButton(button) {
-    const className = String(button.getAttribute("class") || "");
-    return className.includes("cursor-not-allowed") || className.includes("opacity-40");
-  }
-
-  function findActiveOnlineNativeDays(container) {
-    const natives = findOnlineNativeOptions(container);
-
-    for (const [days, button] of natives) {
-      if (button.classList.contains("text-foreground")) return days;
-    }
-
-    return null;
-  }
-
-  function ensureOnlineDayButtons() {
-    const container = findOnlineDaysSelector();
-    if (!container) return;
-
-    const natives = findOnlineNativeOptions(container);
-    const template = natives.get(30) || natives.get(7) || natives.get(1);
-    if (!template) return;
-
-    ONLINE_OPTIONS.forEach((option) => {
-      let button = container.querySelector(
-        "[" + ONLINE_DAYS_ATTR + '="' + option.days + '"]'
-      );
-
-      if (!button) {
-        button = template.cloneNode(true);
-        button.setAttribute(ONLINE_DAYS_ATTR, String(option.days));
-        button.setAttribute(ENHANCE_ATTR, "online-days");
-        button.removeAttribute("aria-disabled");
-        button.className = buildOnlineButtonClass(template.getAttribute("class"));
-
-        const label = button.querySelector("p, span");
-        if (label) {
-          label.textContent = option.label;
-        } else {
-          button.textContent = option.label;
-        }
-
-        container.appendChild(button);
-      }
-
-      updateOnlineButtonState(button, option);
-    });
-  }
-
-  function buildOnlineButtonClass(rawClass) {
-    const classes = String(rawClass || "")
-      .split(/\s+/)
-      .filter(Boolean)
-      .filter(
-        (token) =>
-          ![
-            "cursor-not-allowed",
-            "opacity-40",
-            "grayscale",
-            "text-foreground",
-            "text-muted-foreground",
-            "hover:text-foreground"
-          ].includes(token)
-      );
-
-    classes.push("cursor-pointer", "text-muted-foreground", "hover:text-foreground");
-    return classes.join(" ");
-  }
-
-  function updateOnlineButtonState(button, option) {
-    const locked =
-      state.onlineLocked ||
-      (Number.isFinite(state.onlineMaxDays) && option.days > state.onlineMaxDays);
-
-    button.setAttribute(ONLINE_ACTIVE_ATTR, state.onlineDays === option.days ? "true" : "false");
-    button.setAttribute(ONLINE_LOCKED_ATTR, locked ? "true" : "false");
-
-    if (locked) {
-      button.title = state.onlineLocked
-        ? "需要登录后才能查看更长周期"
-        : "后台在线统计仅保留 " + state.onlineMaxDays + " 天";
-    } else {
-      button.title = "查看最近 " + option.days + " 天";
-    }
-  }
-
-  function activateOnlineCustomDays(days) {
-    const option = ONLINE_OPTIONS.find((item) => item.days === days);
-    if (!option) return;
-
-    const container = findOnlineDaysSelector();
-    if (!container) return;
-
-    const natives = findOnlineNativeOptions(container);
-    const current = findActiveOnlineNativeDays(container);
-
-    // 载体必须是“未被锁定”的原生项，否则 React 不会 setState，也就不会发请求
-    const carrier = [1, 7, 30].find(
-      (candidate) =>
-        candidate !== current &&
-        natives.has(candidate) &&
-        !isDisabledPeriodButton(natives.get(candidate))
-    );
-
-    if (!carrier) {
-      state.onlineLocked = true;
-      scheduleEnhance();
-      return;
-    }
-
-    state.onlineDays = days;
-    state.onlineCarrier = carrier;
-
-    applyOnlineDaysVisual();
-    clickOnlineNativeDay(carrier);
-
-    scheduleEnhance();
-    scheduleDelayedEnhance();
-  }
-
-  function clickOnlineNativeDay(days) {
-    const container = findOnlineDaysSelector();
-    if (!container) return false;
-
-    const button = findOnlineNativeOptions(container).get(days);
-    if (!button) return false;
-
-    state.suppressNativeReset = true;
-    state.syntheticClick = true;
-
-    button.dispatchEvent(
-      new MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-        view: window
-      })
-    );
-
-    state.syntheticClick = false;
-
-    window.setTimeout(() => {
-      state.suppressNativeReset = false;
-    }, 0);
-
-    return true;
-  }
-
-  function handleNativeOnlineDayClick(event, button) {
-    const days = ONLINE_NATIVE_LABELS[normalizeText(button.textContent)];
-    if (!days) return;
-
-    if (!state.onlineDays) return;
-
-    const carrier = state.onlineCarrier;
-    state.onlineDays = null;
-    state.onlineCarrier = null;
-    applyOnlineDaysVisual();
-
-    // 点的正是“载体”时，React 的 selectedDays 没变，不会重新请求，
-    // 必须借另一个值把请求逼出来，再切回目标值。
-    if (days === carrier) {
-      event.preventDefault();
-      event.stopPropagation();
-      forceOnlineNativeDay(days);
-    }
-  }
-
-  async function forceOnlineNativeDay(target) {
-    const bridge = target === 1 ? 7 : 1;
-
-    if (!clickOnlineNativeDay(bridge)) return;
-
-    await sleep(90);
-    clickOnlineNativeDay(target);
-  }
-
-  function applyOnlineDaysVisual() {
-    const container = findOnlineDaysSelector();
-    if (!container) return;
-
-    const natives = findOnlineNativeOptions(container);
-    natives.forEach((button, days) => {
-      if (state.onlineDays && days === state.onlineCarrier) {
-        button.setAttribute(ONLINE_CARRIER_ATTR, "true");
-      } else {
-        button.removeAttribute(ONLINE_CARRIER_ATTR);
-      }
-    });
-
-    ONLINE_OPTIONS.forEach((option) => {
-      const button = container.querySelector(
-        "[" + ONLINE_DAYS_ATTR + '="' + option.days + '"]'
-      );
-      if (button) updateOnlineButtonState(button, option);
-    });
-
-    if (!state.onlineDays) return;
-
-    const active = container.querySelector(
-      "[" + ONLINE_DAYS_ATTR + '="' + state.onlineDays + '"]'
-    );
-
-    if (active) {
-      moveActiveIndicator(container, active);
-    }
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 大周期月卡
-   * ------------------------------------------------------------------ */
-
-  function findOnlineDailyCard() {
-    const titles = Array.from(document.querySelectorAll("p"));
-
-    const title = titles.find((element) => {
-      const text = normalizeText(element.textContent);
-      return text === "每日在线时长" || text === "每月在线时长";
-    });
-
-    if (!title) return null;
-
-    const headerRow = title.parentElement;
-    if (!headerRow) return null;
-
-    // 月卡容器会插在标题行与日卡之间，这里必须跳过它继续往后找
-    let grid = headerRow.nextElementSibling;
-    while (grid) {
-      const className = String(grid.getAttribute("class") || "");
-      if (grid.hasAttribute(MONTH_GRID_ATTR)) {
-        grid = grid.nextElementSibling;
-        continue;
-      }
-      if (className.includes("grid")) break;
-      grid = grid.nextElementSibling;
-    }
-
-    if (!grid) return null;
-
-    return { title: title, headerRow: headerRow, grid: grid };
-  }
-
-  function renderOnlineMonthGrid() {
-    const card = findOnlineDailyCard();
-    if (!card) return;
-
-    const data = state.onlineData;
-    const useMonth = Boolean(data && data.days > ONLINE_MONTH_THRESHOLD);
-    const grid = card.grid;
-
-    if (!useMonth) {
-      if (grid.style.display === "none") grid.style.display = "";
-      if (normalizeText(card.title.textContent) === "每月在线时长") {
-        card.title.textContent = "每日在线时长";
-      }
-
-      const stale = grid.parentElement
-        ? grid.parentElement.querySelector("[" + MONTH_GRID_ATTR + "]")
-        : null;
-      if (stale) stale.remove();
-
-      state.monthRenderedFor = 0;
-      return;
-    }
-
-    if (grid.style.display !== "none") grid.style.display = "none";
-    if (normalizeText(card.title.textContent) !== "每月在线时长") {
-      card.title.textContent = "每月在线时长";
-    }
-
-    const existing = grid.parentElement
-      ? grid.parentElement.querySelector("[" + MONTH_GRID_ATTR + "]")
-      : null;
-
-    if (existing && state.monthRenderedFor === data.monthKey) return;
-
-    const container = existing || document.createElement("div");
-    container.setAttribute(MONTH_GRID_ATTR, "true");
-    container.className = "mt-3 flex flex-col gap-2";
-    container.textContent = "";
-
-    const note = document.createElement("div");
-    note.className = "text-[11px] leading-4 text-muted-foreground tabular-nums";
-    note.textContent =
-      "按自然月汇总 · 实际窗口 " +
-      data.days +
-      " 天" +
-      (Number.isFinite(data.maxDays) ? "（后台保留上限 " + data.maxDays + " 天）" : "") +
-      " · 每日明细仅保留最近 " +
-      Math.min(ONLINE_DETAIL_DAYS, data.days) +
-      " 天";
-    container.appendChild(note);
-
-    const rows = buildMonthRows(data);
-
-    if (rows.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "py-6 text-center text-sm text-muted-foreground";
-      empty.textContent = "暂无在线记录";
-      container.appendChild(empty);
-    } else {
-      const list = document.createElement("div");
-      list.className = "grid grid-cols-1 gap-2 md:grid-cols-2";
-
-      rows.forEach((row) => {
-        list.appendChild(buildMonthCard(row));
-      });
-
-      container.appendChild(list);
-    }
-
-    if (!existing && grid.parentElement) {
-      grid.parentElement.insertBefore(container, grid);
-    }
-
-    state.monthRenderedFor = data.monthKey;
-  }
-
-  function buildMonthRows(data) {
-    const groups = new Map();
-
-    data.daily.forEach((item) => {
-      const key = String(item.date || "").slice(0, 7);
-      if (!/^\d{4}-\d{2}$/.test(key)) return;
-
-      const group = groups.get(key) || { key: key, seconds: 0, days: 0 };
-      group.seconds += item.seconds;
-      group.days += 1;
-      groups.set(key, group);
-    });
-
-    const windowStartWall = data.windowStart + data.tzOffset * 1000;
-    const windowEndWall = data.windowEnd + data.tzOffset * 1000;
-    const rows = [];
-
-    groups.forEach((group) => {
-      const parts = group.key.split("-");
-      const year = Number(parts[0]);
-      const month = Number(parts[1]);
-
-      const monthStart = Date.UTC(year, month - 1, 1);
-      const monthEnd = Date.UTC(year, month, 1);
-
-      const overlap =
-        Math.max(
-          0,
-          Math.min(monthEnd, windowEndWall) - Math.max(monthStart, windowStartWall)
-        ) / 1000;
-
-      rows.push({
-        key: group.key,
-        seconds: group.seconds,
-        days: group.days,
-        total: overlap,
-        rate: overlap > 0 ? (group.seconds / overlap) * 100 : 0
-      });
-    });
-
-    return rows.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0));
-  }
-
-  function buildMonthCard(row) {
-    const card = document.createElement("div");
-    card.className =
-      "flex min-w-0 flex-col gap-2.5 rounded-lg bg-muted/40 px-2.5 py-2 dark:bg-muted/20";
-
-    const head = document.createElement("div");
-    head.className = "flex items-baseline justify-between gap-2 text-xs";
-
-    const month = document.createElement("span");
-    month.className = "text-foreground tabular-nums";
-    month.textContent = row.key;
-
-    const duration = document.createElement("span");
-    duration.className = "text-muted-foreground tabular-nums";
-    duration.textContent = "在线 " + formatOnlineDuration(row.seconds);
-
-    head.appendChild(month);
-    head.appendChild(duration);
-
-    const bar = document.createElement("div");
-    bar.className =
-      "relative h-2 overflow-hidden rounded-full bg-stone-200/70 dark:bg-stone-700";
-
-    const fill = document.createElement("div");
-    fill.className = "h-full rounded-full bg-green-500/90";
-    fill.style.width = Math.min(100, Math.max(0, row.rate)).toFixed(1) + "%";
-
-    bar.appendChild(fill);
-
-    const foot = document.createElement("div");
-    foot.className =
-      "flex justify-between text-[9px] leading-none text-muted-foreground tabular-nums";
-
-    const rate = document.createElement("span");
-    rate.textContent = "在线率 " + row.rate.toFixed(1) + "%";
-
-    const coverage = document.createElement("span");
-    coverage.textContent = row.days + " 天";
-
-    foot.appendChild(rate);
-    foot.appendChild(coverage);
-
-    card.appendChild(head);
-    card.appendChild(bar);
-    card.appendChild(foot);
-
-    return card;
-  }
-
-  function formatOnlineDuration(seconds) {
-    const total = Math.max(0, Math.round(Number(seconds) || 0));
-    const days = Math.floor(total / 86400);
-    const hours = Math.floor((total % 86400) / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-
-    if (days > 0) return hours > 0 ? days + " 天 " + hours + " 小时" : days + " 天";
-    if (hours > 0) return minutes > 0 ? hours + " 小时 " + minutes + " 分" : hours + " 小时";
-    return minutes + " 分";
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 详情页 1 小时 / 网速中线（原有逻辑）
-   * ------------------------------------------------------------------ */
-
-  /*
-   * 直接同步 TanStack Query 里的 1d 原始查询缓存。
-   *
-   * 该前端 useMetricHistory 的 key 为
-   * ["server-metrics", serverId, metric, "1d"]，staleTime=30_000。
-   * 旧版向 fetch 返回裁剪数据，Query 随之缓存只有一小时的数据；
-   * 仅模拟“实时 -> 1 天”并不能保证刷新这份仍然新鲜的查询缓存。
-   *
-   * 现在原生选中周期保持为 1d，切换 1 小时/1 天时直接对 Query 缓存
-   * setQueryData，React Query 通知订阅的图表更新。无需等待 React 桥接及
-   * 下一次 TSDB 请求。若目标页没有 QueryClient，才退回旧兼容流程。
-   */
-  function activateNativeDayPeriod() {
-    void switchMetricPeriodFast("day");
-  }
-
-  function activateHourPeriod() {
-    void switchMetricPeriodFast("hour");
-  }
-
-  function isQueryClient(candidate) {
-    return candidate && typeof candidate.getQueriesData === "function" &&
-      typeof candidate.setQueryData === "function" &&
-      typeof candidate.invalidateQueries === "function";
-  }
-
-  function findMetricQueryClient() {
-    if (isQueryClient(state.metricQueryClient)) return state.metricQueryClient;
-    const group = findPeriodGroup();
-    if (!group) return null;
-    const nodes = [group.buttons.get("1 天"), group.container].filter(Boolean);
-    for (const start of nodes) {
-      // React 把内部 Fiber 挂在真实 DOM 节点上；QueryClientProvider 是其祖先。
-      for (let element = start; element; element = element.parentElement) {
-        const reactFiberKeys = Object.keys(element).filter((k) =>
-          k.startsWith("__reactFiber$") || k.startsWith("__reactContainer$")
-        );
-        for (const fiberKey of reactFiberKeys) {
-          let fiber = element[fiberKey];
-          // __reactContainer$ 指向 HostRoot，可沿 child 找到 provider。
-          if (fiberKey.startsWith("__reactContainer$") && fiber && fiber.current) fiber = fiber.current;
-          let hops = 0;
-          while (fiber && hops++ < 150) {
-            for (const props of [fiber.memoizedProps, fiber.pendingProps]) {
-              if (!props) continue;
-              const candidate = props.client || props.value;
-              if (isQueryClient(candidate)) {
-                state.metricQueryClient = candidate;
-                log("located TanStack QueryClient through React Fiber");
-                return candidate;
-              }
-            }
-            fiber = fiber.return;
+</script>
+<script src="https://cdn.jsdelivr.net/gh/ziwiwiz/nezha-ui@main/traffic-progress.js"></script>
+<script>
+    //* 卡片显示上下行流量 */
+    window.ShowNetTransfer = "true";
+    //* 关掉人物插图 */
+    window.DisableAnimatedMan = "true";
+   //* 自定义描述 */
+    window.CustomDesc = "ccdyz";
+</script>
+                                                            
+<!-- 哪吒详情增强开始 · 适用于官方中文前台，复制整个标记区块即可。 -->
+<!-- 网速窗格 · 右上角为当前周期的累计增量，悬停、聚焦或轻触查看合计及采样区间。 -->
+<style>
+.nz-speed-row{justify-content:space-between;gap:4px;position:relative;container-type:inline-size}
+.nz-speed-row>section{min-width:0}
+.nz-volume{display:grid;flex:none;justify-items:end;font-size:11px;font-weight:500;line-height:16px;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:help;border:0;padding:0;background:none;color:inherit}
+.nz-volume span:before{display:inline-block;margin-right:4px;font-weight:700;content:'↑';color:hsl(var(--chart-1))}
+.nz-volume span+span:before{content:'↓';color:hsl(var(--chart-4))}
+.nz-volume-info{position:absolute;right:0;top:calc(100% + 5px);z-index:45;max-width:100%;padding:10px 13px;border:1px solid hsl(var(--border));border-radius:10px;background:hsl(var(--card));color:hsl(var(--card-foreground));box-shadow:0 5px 20px #0002;white-space:pre-line;font-size:12px;line-height:1.7;font-variant-numeric:tabular-nums;pointer-events:none}
+@container(max-width:270px){.nz-speed-row>section{gap:8px;flex:1}.nz-speed-row>section>div{width:auto;flex:1;white-space:nowrap}}
+@container(max-width:240px){.nz-speed-row>section{gap:4px}.nz-speed-row>section p,.nz-volume{font-size:10px!important}}
+</style>
+<script>
+(()=>{
+  'use strict';
+  if(window.__nzVolume) return;
+  window.__nzVolume=true;
+  const periods={'实时':60,'1 小时':3600,'1 天':86400,'7 天':604800,'30 天':2592000};
+  const node=()=>location.pathname.match(/^\/server\/(\d+)\/?$/)?.[1];
+  const recent=new Map();
+  let active,frame=0,lastPoll=0;
+  // 前台通常先连接 WebSocket，再加载自定义脚本。直接复用详情组件收到的服务器状态，
+  // 不改写 WebSocket 构造器，不新建连接，也不从已四舍五入的 TiB 文本反推字节数。
+  function sample(id,row){
+    const name=document.querySelector('.server-info .server-name');
+    for(const el of [name,row,document.querySelector('.server-info')]){
+      if(!el)continue;
+      const key=Object.keys(el).find(k=>k.startsWith('__reactFiber$'));
+      for(let f=el[key];f;f=f.return){
+        for(const props of [f.memoizedProps,f.alternate?.memoizedProps]){
+          if(!props)continue;
+          for(const s of [props,props.server,props.data,props.serverInfo,props.serverData,props.currentServer,props.item]){
+            if(String(s?.id)!==id||!s?.state||!s.last_active)continue;
+            const time=Date.parse(s.last_active);
+            const point=[time,s.state.net_out_transfer,s.state.net_in_transfer];
+            if(!point.every(v=>Number.isFinite(v)&&v>=0))continue;
+            const list=recent.get(id)||[];
+            if(time<=list.at(-1)?.[0])continue;
+            list.push(point);
+            while(list.length>1&&(list[1][0]<time-90000||list.length>180))list.shift();
+            recent.set(id,list);
           }
         }
       }
     }
-    return null;
   }
-
-  function metricKeyFor(serverId, metric) {
-    const url = new URL(`/api/v1/server/${serverId}/metrics`, window.location.origin);
-    url.searchParams.set("metric", metric);
-    url.searchParams.set("period", "1d");
-    return metricsCacheKey(url);
+  function bytes(n){
+    const units=['B','KiB','MiB','GiB','TiB','PiB'];let i=0;
+    while(n>=1024&&i<units.length-1){n/=1024;i++}
+    return n.toFixed(i?2:0)+' '+units[i];
   }
-
-  function slicePointsForHour(points) {
-    if (!Array.isArray(points) || points.length === 0) return points;
-    const latestTs = points.reduce((max, item) => {
-      const ts = Number(item && item.ts);
-      return Number.isFinite(ts) ? Math.max(max, ts) : max;
-    }, 0);
-    if (!latestTs) return points;
-    return points.filter((point) => Number(point && point.ts) >= latestTs - HOUR_MS);
+  const stamp=t=>new Date(t).toLocaleString('zh-CN',{hour12:false});
+  // 同一时间戳配对双向累计值。保留有效零值，不把缺测当作零流量。
+  async function history(view){
+    if(view.loading) return;
+    view.loading=true;
+    const task=view.task=new AbortController(),timeout=setTimeout(()=>task.abort(),16000);
+    try{
+      const [up,down]=await Promise.all(['out','in'].map(async dir=>{
+        const m='net_'+dir+'_transfer';
+        const res=await fetch('/api/v1/server/'+view.id+'/metrics?metric='+m+(view.period==='1d'?'':'&period='+view.period),{signal:task.signal,cache:'no-store'});
+        const body=await res.json();
+        if(!res.ok||!body.success||String(body.data?.server_id)!==view.id||body.data.metric!==m) throw Error();
+        return new Map((body.data.data_points||[]).filter(p=>Number.isFinite(p.ts)&&Number.isFinite(p.value)&&p.value>=0).map(p=>[p.ts,p.value]));
+      }));
+      if(active!==view)return;
+      view.fetched=Date.now();
+      view.points=[...up].filter(([t])=>down.has(t)).map(([t,u])=>[t,u,down.get(t)]).sort((a,b)=>a[0]-b[0]);
+      view.error=view.points.length?'':'暂无 TSDB 采样';
+    }catch{view.error='历史读取失败，请检查权限或网络'}
+    finally{clearTimeout(timeout);view.loading=false;view.next=Date.now()+60000;if(active===view)draw(view)}
   }
-
-  function metricPointsEqual(left, right) {
-    if (left === right) return true;
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
-    for (let i = 0; i < left.length; i++) {
-      if (left[i]?.ts !== right[i]?.ts || left[i]?.value !== right[i]?.value) return false;
+  // 时间窗以最新上报为终点。历史桶内的具体采样时刻不可见，跨桶边界只能估算。
+  function calculate(view){
+    const live=recent.get(view.id)||[],last=live.at(-1),span=view.seconds*1000;
+    const now=Date.now(),step=view.step;
+    const end=last?.[0]||Math.min(view.points.at(-1)?.[0]+step,view.fetched);
+    const cutoff=(now-end>(last?30000:step+30000)?now:end)-span;
+    if(!end||now-end>=span)return null;
+    // 实时覆盖整个窗口后完全丢弃历史点。混合时删去可能与首个实时点重叠的聚合桶。
+    const full=last&&live[0][0]<=cutoff;
+    // TSDB 的时间戳是桶起点，累计值对应桶内末次采样。按桶末近似对齐，避免多扣一桶。
+    const seq=full?live:view.points.filter(p=>!last||p[0]+step<=live[0][0])
+      .map(([t,u,d])=>[Math.min(t+step,view.fetched),u,d]).concat(live);
+    if(seq.length<2)return null;
+    let i=seq.length-1;
+    while(i>0&&seq[i][0]>cutoff)i--;
+    if(i===seq.length-1)return null;
+    const total=[0,0];let reset=false,gap=false,partial=seq[i][0]>cutoff;
+    let start=seq[i][0];
+    for(let j=i+1;j<seq.length;j++){
+      const a=seq[j-1],z=seq[j],dt=z[0]-a[0];
+      const maxGap=last&&a[0]>=live[0][0]?15000:step*2.5;
+      const back=z[1]<a[1]||z[2]<a[2];
+      if(dt>maxGap)gap=true;
+      if(back)reset=true;
+      // 大缺口或计数器回退不做跨界插值，回退区间仅累加新计数器值。
+      if(a[0]<cutoff&&(dt>maxGap||back)){start=z[0];partial=true;continue}
+      const fraction=Math.min(1,(z[0]-cutoff)/dt);
+      if(a[0]<cutoff)start=cutoff;
+      for(let k=1;k<=2;k++)total[k-1]+=(z[k]>=a[k]?z[k]-a[k]:z[k])*fraction;
     }
-    return true;
+    if(start>=end)return null;
+    const notes=[full?'实时上报':'历史采样'+(last?' + 实时上报':'')];
+    if(partial)notes.push('窗口起点缺少约 '+Math.ceil((start-cutoff)/1000)+' 秒');
+    if(gap)notes.push('采样有间断');if(reset)notes.push('计数器回退');
+    if(now-end>(last?30000:step+30000))notes.push('数据已滞后');
+    if(view.error&&!full)notes.push(view.error);
+    return {total:total.map(Math.round),start,end,notes};
   }
-
-  function patchMetricQueryCache(mode, client = findMetricQueryClient()) {
-    const serverId = getServerIdFromPath();
-    if (!client || serverId === null) return { available: false, patched: 0, missing: 0 };
-
-    const entries = client.getQueriesData({ queryKey: ["server-metrics", serverId] });
-    let patched = 0;
-    let missing = 0;
-    for (const [queryKey, currentPoints] of entries) {
-      if (!Array.isArray(queryKey) || queryKey.length !== 4 || queryKey[3] !== "1d") continue;
-      if (!Array.isArray(currentPoints)) continue;
-
-      const cacheKey = metricKeyFor(serverId, queryKey[2]);
-      let fullPoints = state.dayQueryFullPoints.get(cacheKey);
-      if (!fullPoints && mode === "hour") {
-        // 1d 已从 Query 缓存命中、并未发起 fetch：当前 points 仍是完整数据。
-        fullPoints = currentPoints;
-        state.dayQueryFullPoints.set(cacheKey, fullPoints);
-      }
-      if (!fullPoints) {
-        missing++;
-        continue;
-      }
-      const expected = mode === "hour" ? slicePointsForHour(fullPoints) : fullPoints;
-      if (!metricPointsEqual(currentPoints, expected)) {
-        client.setQueryData(queryKey, expected);
-        patched++;
-      }
+  function draw(v){
+    if(active!==v||!v.button.isConnected)return;
+    // 历史请求未完成时不得把几秒的实时数据标为长周期流量。
+    const live=recent.get(v.id);
+    const ready=v.points.length>=2||(v.seconds===60&&live?.length>1&&live.at(-1)[0]-live[0][0]>=60000);
+    const result=ready?calculate(v):null,title='最近 '+(v.seconds===60?'60 秒':v.label)+'流量';
+    const lines=[title];let values=['—','—'];
+    if(result){
+      const {total:[up,down],start,end,notes}=result;
+      values=[bytes(up),bytes(down)];
+      lines.push('↑ 上传 '+values[0]+'　↓ 下载 '+values[1],'合计 '+bytes(up+down),stamp(start)+' 至 '+stamp(end),'估算 · '+notes.join(' · '));
+    }else lines.push(v.error||(v.loading?'正在加载历史…':'等待有效采样'));
+    v.button.querySelectorAll('span').forEach((s,i)=>{if(s.textContent!==values[i])s.textContent=values[i]});
+    const text=lines.join('\n');
+    if(v.tip.textContent!==text){v.tip.textContent=text;v.button.setAttribute('aria-label',lines.join('，'))}
+  }
+  // 跟随原生周期高亮以及增强版小时按钮。保留原图与中线，不改图表的高度。
+  function mount(row,id,label){
+    const seconds=periods[label],period=seconds<=86400?'1d':seconds/86400+'d';
+    const button=document.createElement('button'),tip=document.createElement('div');
+    button.type='button';button.className='nz-volume';button.innerHTML='<span>—</span><span>—</span>';
+    tip.className='nz-volume-info';tip.hidden=true;tip.setAttribute('role','tooltip');
+    row.classList.add('nz-speed-row');row.append(button,tip);
+    button.onpointerenter=e=>{if(e.pointerType==='mouse')tip.hidden=false};
+    button.onpointerleave=e=>{if(e.pointerType==='mouse')tip.hidden=true};
+    button.onfocus=()=>{if(button.matches(':focus-visible'))tip.hidden=false};
+    button.onclick=e=>{tip.hidden=e.pointerType==='touch'?!tip.hidden:false};
+    button.onblur=()=>tip.hidden=true;
+    button.onkeydown=e=>{if(e.key==='Escape')tip.hidden=true};
+    active={id,label,seconds,period,step:{'1d':30000,'7d':1800000,'30d':7200000}[period],row,button,tip,points:[],next:0};
+  }
+  function sync(){
+    frame=0;
+    const id=node(),group=id&&document.querySelector('.server-info .nz-picker:not([data-testid])');
+    const label=group?.querySelector('.nz-hour[aria-pressed=true]')?'1 小时':group?.querySelector('.rounded-full.px-3.text-foreground')?.textContent.trim();
+    const row=periods[label]&&[...document.querySelectorAll('.server-charts > *')].find(c=>{
+      const labels=[...c.querySelectorAll('p')].map(el=>el.textContent.trim());return labels.includes('上传')&&labels.includes('下载');
+    })?.querySelector('section > div.flex.items-center');
+    if(active&&(active.row!==row||active.id!==id||active.label!==label||!active.button.isConnected)){
+      active.task?.abort();active.button.remove();active.tip.remove();active.row.classList.remove('nz-speed-row');active=null;
     }
-    return { available: true, patched, missing };
-  }
-
-  function restoreFullDayQueryCache() {
-    const client = findMetricQueryClient();
-    if (!client) return false;
-    const result = patchMetricQueryCache("day", client);
-    if (result.missing) {
-      // 缺少完整原始值时，显式使查询过期，避免继续命中被截断的 30 秒缓存。
-      const serverId = getServerIdFromPath();
-      void client.invalidateQueries({ queryKey: ["server-metrics", serverId,], refetchType: "active" });
-    }
-    return true;
-  }
-
-  function scheduleCacheReconciliation(id, target) {
-    // 处理切换边缘同时结束的旧 fetch / React Query 写入。
-    [0, 40, 140, 450, 1000].forEach((ms) => {
-      window.setTimeout(() => {
-        if (state.periodSwitchId !== id || state.periodServerId !== getServerIdFromPath()) return;
-        if (target === "day" && !state.hourMode) patchMetricQueryCache("day");
-        if (target === "hour" && state.hourMode) patchMetricQueryCache("hour");
-      }, ms);
-    });
-  }
-
-  async function switchMetricPeriodFast(target) {
-    const group = findPeriodGroup();
-    if (!group) return;
-    const client = findMetricQueryClient();
-    if (!client) {
-      warn("尚未定位 React QueryClient，改用兼容切换流程。", target);
-      return fallbackSwitchHourDayPeriod(target);
-    }
-
-    const id = ++state.periodSwitchId;
-    const wantHour = target === "hour";
-    state.periodTarget = target;
-    // 在修改 Query 缓存前设置模式，使后续并发 fetch 返回目标模式。
-    state.hourMode = wantHour;
-    state.dayRestoreUntil = wantHour ? 0 : Date.now() + 8000;
-
-    const result = patchMetricQueryCache(target, client);
-    log("direct query cache period change", { target, ...result });
-
-    // 如果用户本来在实时、7 天或 30 天，则只需点一次原生 1 天。
-    // 如果原生早已是 1 天，绝不额外桥接，更不会再等待下一次 fetch。
-    const currentNative = findActiveNativeLabel(group);
-    if (currentNative !== "1 天") clickNativePeriod("1 天");
-
-    if (!wantHour && result.missing) {
-      const serverId = getServerIdFromPath();
-      void client.invalidateQueries({ queryKey: ["server-metrics", serverId], refetchType: "active" });
-    }
-    scheduleCacheReconciliation(id, target);
-    scheduleEnhance();
-    state.periodTarget = null;
-  }
-
-  // 旧版 React 或 QueryClient 不可访问时的保底逻辑，正常不经过这里。
-  async function fallbackSwitchHourDayPeriod(target) {
-    return switchHourDayPeriod(target);
-  }
-
-  function isCurrentPeriodSwitch(id) {
-    return state.periodSwitchId === id;
-  }
-
-  async function waitForNativePeriod(label, id, timeout = 1800) {
-    const started = performance.now();
-    while (isCurrentPeriodSwitch(id) && performance.now() - started < timeout) {
-      const group = findPeriodGroup();
-      if (group && findActiveNativeLabel(group) === label) return true;
-      await sleep(25);
-    }
-    return false;
-  }
-
-  async function waitForOneDayMetrics(previous, id, timeout = 1200) {
-    const started = performance.now();
-    while (isCurrentPeriodSwitch(id) && performance.now() - started < timeout) {
-      if (state.oneDayMetricsDelivered > previous) return true;
-      await sleep(30);
-    }
-    return false;
-  }
-
-  async function switchHourDayPeriod(target) {
-    const id = ++state.periodSwitchId;
-    state.periodTarget = target;
-    const wantHour = target === "hour";
-
-    // 切回整天时必须从这一刻起停止裁剪 1d 数据。
-    if (!wantHour) {
-      state.hourMode = false;
-      // 有些图表会在主请求结束后分批加载；继续短暂提供完整 1d 缓存。
-      state.dayRestoreUntil = Date.now() + 8000;
-    } else {
-      state.dayRestoreUntil = 0;
-    }
-
-    try {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (!isCurrentPeriodSwitch(id)) return;
-
-        let group = findPeriodGroup();
-        if (!group) {
-          await sleep(100);
-          group = findPeriodGroup();
-        }
-        if (!group || !group.buttons.has("1 天")) return;
-
-        const currentNative = findActiveNativeLabel(group);
-
-        // 如果原生已选 1 天，先切到实时，使 React 接受后续 1d 点击为状态变化。
-        // 第二轮无论如何都强制走一次桥接，避免出现缓存数据未被刷新。
-        if (currentNative === "1 天" || attempt > 0) {
-          if (!clickNativePeriod("实时")) return;
-          const bridged = await waitForNativePeriod("实时", id);
-          if (!isCurrentPeriodSwitch(id)) return;
-          if (!bridged) {
-            warn("未确认 React 已切换到实时，停止本次操作以避免状态错乱。");
-            return;
-          }
-        }
-
-        // 给 React 一次绘制机会；这不是用时间猜 React 是否提交。
-        await new Promise((resolve) => requestAnimationFrame(() => resolve()));
-        if (!isCurrentPeriodSwitch(id)) return;
-
-        // 最终点击 1 天之前设置模式，确保请求回包可按目标模式处理。
-        state.hourMode = wantHour;
-        const requestedBefore = state.oneDayMetricsDelivered;
-        if (!clickNativePeriod("1 天")) return;
-
-        const selected = await waitForNativePeriod("1 天", id);
-        if (!isCurrentPeriodSwitch(id)) return;
-        const requested = await waitForOneDayMetrics(requestedBefore, id);
-        if (!isCurrentPeriodSwitch(id)) return;
-
-        log("period switch", { target, attempt, selected, requested });
-        if (selected && requested) return;
-      }
-      warn("1 小时 / 1 天切换后未观察到完整的 1d 请求；可开启 DEBUG 检查。");
-    } catch (error) {
-      warn("1 小时 / 1 天切换失败。", error);
-    } finally {
-      if (isCurrentPeriodSwitch(id)) {
-        state.periodTarget = null;
-        scheduleEnhance();
-        scheduleDelayedEnhance();
-      }
+    if(!row||document.hidden)return;
+    // 限制高频图表动画触发的重复读取，路由变更时立即采样。
+    if(!active||performance.now()-lastPoll>=400){sample(id,row);lastPoll=performance.now()}
+    for(const [key,points] of recent)if(key!==id&&Date.now()-points.at(-1)[0]>120000)recent.delete(key);
+    if(!active)mount(row,id,label);
+    const live=recent.get(id),enough=label==='实时'&&live?.length>1&&live.at(-1)[0]-live[0][0]>=60000;
+    if(!enough&&Date.now()>=active.next)history(active);
+    const latest=live?.at(-1)?.[0];
+    if(active.latest!==latest||!active.tip.textContent||Date.now()-active.drawn>=5000){
+      active.latest=latest;active.drawn=Date.now();draw(active);
     }
   }
-
-  function clickNativePeriod(label) {
-    const group = findPeriodGroup();
-    const button = group && group.buttons && group.buttons.get(label);
-    if (!button || isDisabledPeriodButton(button)) return false;
-
-    // React 的原生 click 是同步派发；只在该事件的捕获阶段屏蔽自拦截。
-    const priorSuppress = state.suppressNativeReset;
-    state.suppressNativeReset = true;
-    state.syntheticPeriodClick = true;
-    try {
-      button.dispatchEvent(
-        new MouseEvent("click", {
-          bubbles: true,
-          cancelable: true,
-          view: window
-        })
-      );
-    } finally {
-      state.syntheticPeriodClick = false;
-      state.suppressNativeReset = priorSuppress;
-    }
-    return true;
-  }
-
-  function scheduleDelayedEnhance() {
-    [60, 180, 450, 900, 1500].forEach((delay) => {
-      window.setTimeout(scheduleEnhance, delay);
-    });
-  }
-
-  function scheduleEnhance() {
-    if (state.enhanceFrame) return;
-
-    state.enhanceFrame = window.requestAnimationFrame(() => {
-      state.enhanceFrame = 0;
-
-      try {
-        enhancePage();
-      } catch (error) {
-        warn("页面增强失败。", error);
-      }
-    });
-  }
-
-  function enhancePage() {
-    ensureStyles();
-    syncOnlineContext();
-    ensureHourTab();
-    patchNetworkMidline();
-    ensureOnlineDayButtons();
-    applyOnlineDaysVisual();
-    renderOnlineMonthGrid();
-  }
-
-  function syncOnlineContext() {
-    const id = getServerIdFromPath();
-
-    // Next/React 的客户端路由不会重建 userscript：跨服务器时需要清除旧状态。
-    if (id !== state.periodServerId) {
-      state.periodServerId = id;
-      state.periodSwitchId++;
-      state.periodTarget = null;
-      state.hourMode = false;
-      state.dayRawCache.clear();
-      state.dayQueryFullPoints.clear();
-      state.metricQueryClient = null;
-      state.dayRestoreUntil = 0;
-    }
-
-    if (id !== state.onlineServerId) {
-      state.onlineServerId = id;
-      resetOnlineState();
-    }
-  }
-
-  function resetOnlineState() {
-    state.onlineDays = null;
-    state.onlineCarrier = null;
-    state.onlineData = null;
-    state.monthRenderedFor = 0;
-    state.onlineLocked = false;
-  }
-
-  function findPeriodGroup() {
-    const containers = Array.from(document.querySelectorAll("div[class*='rounded-full']"))
-      .filter((element) => {
-        // 避免误选其它 Tab 内仍留在 DOM 中的隐藏历史周期选择器。
-        if (!element.isConnected || element.getClientRects().length === 0) return false;
-        const text = normalizeText(element.textContent);
-        const className = String(element.getAttribute("class") || "");
-        return (
-          className.includes("bg-muted") &&
-          NATIVE_PERIOD_LABELS.every((label) => text.includes(label))
-        );
-      })
-      .sort((a, b) => normalizeText(a.textContent).length - normalizeText(b.textContent).length);
-
-    for (const container of containers) {
-      const buttons = new Map();
-      const slots = new Map();
-
-      NATIVE_PERIOD_LABELS.forEach((label) => {
-        const matches = Array.from(container.querySelectorAll("div"))
-          .filter((element) => !element.hasAttribute(HOUR_TAB_ATTR))
-          .filter((element) => normalizeText(element.textContent) === label)
-          .filter((element) =>
-            String(element.getAttribute("class") || "").includes("rounded-full")
-          );
-
-        const button =
-          matches.find((element) =>
-            String(element.getAttribute("class") || "").includes("px-3")
-          ) || matches[0];
-
-        if (button) {
-          buttons.set(label, button);
-          slots.set(label, getDirectChildWithin(container, button));
-        }
-      });
-
-      if (NATIVE_PERIOD_LABELS.every((label) => buttons.has(label))) {
-        return {
-          container: container,
-          buttons: buttons,
-          slots: slots
-        };
-      }
-    }
-
-    return null;
-  }
-
-  function getDirectChildWithin(container, element) {
-    let node = element;
-
-    while (node && node.parentElement !== container) {
-      node = node.parentElement;
-    }
-
-    return node || element;
-  }
-
-  function ensureHourTab() {
-    const group = findPeriodGroup();
-    if (!group) return;
-
-    const hourButton = getOrCreateHourButton(group);
-    if (!hourButton) return;
-
-    applyHourVisualState(group, hourButton);
-  }
-
-  function getOrCreateHourButton(group) {
-    const existing = group.container.querySelector("[" + HOUR_TAB_ATTR + "]");
-    if (existing) return existing;
-
-    const dayButton = group.buttons.get("1 天");
-    if (!dayButton) return null;
-
-    const hourButton = dayButton.cloneNode(true);
-    hourButton.setAttribute(HOUR_TAB_ATTR, "true");
-    hourButton.setAttribute(ENHANCE_ATTR, "hour-tab");
-    hourButton.setAttribute("data-nezha-hour-active", "false");
-    replaceButtonLabel(hourButton, HOUR_LABEL);
-
-    const daySlot = group.slots && group.slots.get("1 天");
-    group.container.insertBefore(hourButton, daySlot || dayButton);
-    return hourButton;
-  }
-
-  function replaceButtonLabel(button, label) {
-    const candidates = Array.from(button.querySelectorAll("p, span, div")).reverse();
-    const textNode = candidates.find((element) => normalizeText(element.textContent) === "1 天");
-
-    if (textNode) {
-      textNode.textContent = label;
-    } else {
-      button.textContent = label;
-    }
-  }
-
-  function applyHourVisualState(group, hourButton) {
-    const oneDayButton = group.buttons.get("1 天");
-    const activeTarget = state.hourMode ? hourButton : findActiveNativeButton(group);
-
-    hourButton.setAttribute("data-nezha-hour-active", state.hourMode ? "true" : "false");
-
-    if (oneDayButton) {
-      oneDayButton.classList.toggle("nezha-hour-native-muted", state.hourMode);
-    }
-
-    if (activeTarget) {
-      moveActiveIndicator(group.container, activeTarget);
-    }
-  }
-
-  function findActiveNativeButton(group) {
-    const activeLabel = findActiveNativeLabel(group);
-    return activeLabel ? group.buttons.get(activeLabel) : null;
-  }
-
-  function findActiveNativeLabel(group) {
-    const enabled = [...group.buttons.entries()].filter(([, button]) => !isDisabledPeriodButton(button));
-
-    // 优先读取组件明确标记的选中态，避免未选中按钮也没有 muted class。
-    for (const [label, button] of enabled) {
-      if (
-        button.getAttribute("aria-pressed") === "true" ||
-        button.getAttribute("aria-selected") === "true" ||
-        button.getAttribute("data-state") === "active"
-      ) return label;
-    }
-
-    for (const [label, button] of enabled) {
-      if (button.classList.contains("text-foreground") &&
-          !button.classList.contains("text-muted-foreground")) return label;
-    }
-
-    // 兼容旧版前端：选中按钮不带 muted，非选中按钮带 muted。
-    for (const [label, button] of enabled) {
-      if (!button.classList.contains("text-muted-foreground")) return label;
-    }
-    return null;
-  }
-
-  function moveActiveIndicator(container, target) {
-    const indicator = container.querySelector(".active-indicator-fade-in");
-    if (!indicator || !target) return;
-
-    const containerRect = container.getBoundingClientRect();
-    const targetRect = target.getBoundingClientRect();
-
-    if (!containerRect.width || !targetRect.width) return;
-
-    const x = targetRect.left - containerRect.left + container.scrollLeft;
-    const y = targetRect.top - containerRect.top + container.scrollTop;
-
-    indicator.style.width = String(targetRect.width) + "px";
-    indicator.style.height = String(targetRect.height) + "px";
-    indicator.style.transform = "translate(" + x + "px, " + y + "px)";
-  }
-
-  function patchNetworkMidline() {
-    const card = findNetworkSpeedCard();
-    if (!card) return;
-
-    const svg = card.querySelector("svg.recharts-surface");
-    if (!svg) return;
-
-    const nativeTickTexts = getNativeSpeedTickTexts(svg);
-    if (nativeTickTexts.length >= 3) {
-      removeNetworkMidline(card);
-      return;
-    }
-    if (nativeTickTexts.length < 2) return;
-
-    const tickInfos = nativeTickTexts
-      .map((element) => ({
-        element: element,
-        y: readSvgNumber(element, "y"),
-        value: parseSpeedTick(element.textContent)
-      }))
-      .filter((item) => isFiniteNumber(item.y) && isFiniteNumber(item.value))
-      .sort((a, b) => a.y - b.y);
-
-    if (tickInfos.length < 2) return;
-
-    const topTick = tickInfos[0];
-    const bottomTick = tickInfos[tickInfos.length - 1];
-    const midLabelY = (topTick.y + bottomTick.y) / 2;
-    const midValue = (topTick.value + bottomTick.value) / 2;
-
-    const gridLines = getNativeHorizontalGridLines(svg);
-    const lineInfo = getMidlineGeometry(svg, gridLines, topTick, bottomTick);
-    if (!lineInfo) return;
-
-    const existingLine = card.querySelector("[" + MIDLINE_ATTR + "]");
-    const existingLabel = card.querySelector("[" + MIDLABEL_ATTR + "]");
-    const line = existingLine || createMidline(gridLines[0]);
-    const label = existingLabel || createMidLabel(topTick.element);
-
-    const gridGroup =
-      svg.querySelector(".recharts-cartesian-grid-horizontal") ||
-      svg.querySelector(".recharts-cartesian-grid") ||
-      svg;
-    const labelGroup =
-      svg.querySelector(".recharts-yAxis .recharts-cartesian-axis-tick-labels") ||
-      svg.querySelector(".recharts-yAxis") ||
-      svg;
-
-    applyMidlineGeometry(line, lineInfo);
-    applyMidLabel(label, midLabelY, midValue);
-
-    if (!existingLine) gridGroup.appendChild(line);
-    if (!existingLabel) labelGroup.appendChild(label);
-  }
-
-  function findNetworkSpeedCard() {
-    return Array.from(document.querySelectorAll(".server-charts > *")).find((card) => {
-      const text = normalizeText(card.textContent);
-      return text.includes("上传") && text.includes("下载") && /M\/s/.test(text);
-    });
-  }
-
-  function removeNetworkMidline(card) {
-    card
-      .querySelectorAll("[" + MIDLINE_ATTR + "], [" + MIDLABEL_ATTR + "]")
-      .forEach((element) => element.remove());
-  }
-
-  function getNativeSpeedTickTexts(svg) {
-    return Array.from(
-      svg.querySelectorAll(".recharts-yAxis text, text.recharts-cartesian-axis-tick-value")
-    )
-      .filter((element) => !element.hasAttribute(MIDLABEL_ATTR))
-      .filter((element) => /M\/s$/.test(normalizeText(element.textContent)));
-  }
-
-  function getNativeHorizontalGridLines(svg) {
-    return Array.from(svg.querySelectorAll(".recharts-cartesian-grid-horizontal line"))
-      .filter((line) => !line.hasAttribute(MIDLINE_ATTR))
-      .filter((line) => isFiniteNumber(readSvgNumber(line, "y1")));
-  }
-
-  function getMidlineGeometry(svg, gridLines, topTick, bottomTick) {
-    if (gridLines.length >= 2) {
-      const sortedLines = gridLines
-        .map((line) => ({
-          line: line,
-          y: readSvgNumber(line, "y1")
-        }))
-        .filter((item) => isFiniteNumber(item.y))
-        .sort((a, b) => a.y - b.y);
-
-      const topLine = sortedLines[0];
-      const bottomLine = sortedLines[sortedLines.length - 1];
-
-      if (topLine && bottomLine) {
-        return {
-          x1: readSvgNumber(topLine.line, "x1"),
-          x2: readSvgNumber(topLine.line, "x2"),
-          y: (topLine.y + bottomLine.y) / 2
-        };
-      }
-    }
-
-    const width =
-      readSvgNumber(svg, "width") ||
-      (svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width);
-    const left = readSvgNumber(topTick.element, "x") || 0;
-
-    if (!width) return null;
-
-    return {
-      x1: left + 12,
-      x2: width - 8,
-      y: (topTick.y + bottomTick.y) / 2
-    };
-  }
-
-  function createMidline(templateLine) {
-    const line = templateLine
-      ? templateLine.cloneNode(false)
-      : document.createElementNS("http://www.w3.org/2000/svg", "line");
-
-    line.setAttribute(MIDLINE_ATTR, "true");
-    line.setAttribute(ENHANCE_ATTR, "network-midline");
-
-    if (!line.getAttribute("stroke")) line.setAttribute("stroke", "#ccc");
-    if (!line.getAttribute("fill")) line.setAttribute("fill", "none");
-
-    return line;
-  }
-
-  function applyMidlineGeometry(line, geometry) {
-    line.setAttribute("x1", String(geometry.x1));
-    line.setAttribute("x2", String(geometry.x2));
-    line.setAttribute("y1", String(geometry.y));
-    line.setAttribute("y2", String(geometry.y));
-  }
-
-  function createMidLabel(templateText) {
-    const label = templateText.cloneNode(true);
-    label.setAttribute(MIDLABEL_ATTR, "true");
-    label.setAttribute(ENHANCE_ATTR, "network-midlabel");
-    return label;
-  }
-
-  function applyMidLabel(label, y, value) {
-    label.setAttribute("y", String(y));
-    label.textContent = formatSpeedTick(value);
-  }
-
-  function readSvgNumber(element, attr) {
-    const value = Number(element && element.getAttribute && element.getAttribute(attr));
-    return Number.isFinite(value) ? value : NaN;
-  }
-
-  function parseSpeedTick(text) {
-    const match = normalizeText(text).match(/^(-?\d+(?:\.\d+)?)M\/s$/);
-    return match ? Number(match[1]) : NaN;
-  }
-
-  function formatSpeedTick(value) {
-    if (!Number.isFinite(value)) return "";
-    if (Math.abs(value) < 0.0001) return "0M/s";
-
-    const fixed =
-      Math.abs(value) < 10 && Math.abs(value % 1) > 0.0001
-        ? value.toFixed(1)
-        : value.toFixed(0);
-    return fixed.replace(/\.0$/, "") + "M/s";
-  }
-
-  function startObserver() {
-    if (state.observerStarted) return;
-
-    const root = document.documentElement || document;
-    const observer = new MutationObserver(scheduleEnhance);
-    observer.observe(root, {
-      childList: true,
-      subtree: true,
-      characterData: true
-    });
-
-    window.addEventListener("resize", scheduleDelayedEnhance, { passive: true });
-    window.addEventListener("popstate", scheduleDelayedEnhance, { passive: true });
-    document.addEventListener("visibilitychange", scheduleDelayedEnhance, { passive: true });
-
-    state.observerStarted = true;
-    scheduleEnhance();
-    scheduleDelayedEnhance();
-  }
-
-  function boot() {
-    patchFetch();
-    installClickListener();
-    ensureStyles();
-    startObserver();
-  }
-
-  if (document.documentElement) {
-    boot();
-  } else {
-    document.addEventListener("DOMContentLoaded", boot, { once: true });
-  }
+  function schedule(){if(!frame)frame=requestAnimationFrame(sync)}
+  new MutationObserver(schedule).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','aria-pressed']});
+  document.addEventListener('visibilitychange',()=>{if(active)active.next=0;schedule()});
+  setInterval(()=>{if(active&&!document.hidden)schedule()},1000);schedule();
 })();
+</script>
+<!-- 在线页 · 长周期单独请求，避免将多年数据写入原生 1 天缓存。 -->
+<style>
+/* 当前主题的颜色变量保存 HSL 分量。原生指示器保留宽度、位置和过渡动画。 */
+.nz-picker{max-width:100%;isolation:isolate}
+.nz-picker>.active-indicator-fade-in{transition:transform .3s ease,width .3s ease!important;pointer-events:none}
+.nz-picker.nz-picked>.active-indicator-fade-in{transform:translate(var(--nz-x),var(--nz-y))!important;width:var(--nz-w)!important;height:var(--nz-h)!important}
+.nz-picker.nz-picked .text-foreground{color:hsl(var(--muted-foreground))!important}
+.nz-picker .nz-option{position:relative;z-index:20;white-space:nowrap;border-radius:999px;cursor:pointer;font-size:12px;font-weight:500;line-height:16px;padding:6px 12px;color:hsl(var(--muted-foreground));transition:color .25s}
+.nz-picker .nz-option:is([aria-pressed=true],:enabled:hover){color:hsl(var(--foreground))}
+.nz-picker .nz-option:disabled{cursor:not-allowed;opacity:.4}
+.nz-picker .nz-option[aria-busy=true]{cursor:progress;box-shadow:inset 0 -2px hsl(var(--foreground)/.35)}
+.nz-year-view>:not(:first-child):not(.nz-months){display:none!important}
+.nz-months{font-variant-numeric:tabular-nums;color:hsl(var(--foreground));min-width:0}
+.nz-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:16px 0;margin-bottom:16px;row-gap:18px;text-align:center}
+.nz-summary>div{display:grid;justify-items:center;gap:8px;align-content:start}
+.nz-summary>div+div{border-left:1px solid hsl(var(--border)/.6)}
+.nz-summary strong{font-size:clamp(16px,2vw,22px);font-weight:500;line-height:28px;letter-spacing:-.025em}
+.nz-months small,.nz-months span{font-size:12px;line-height:16px;color:hsl(var(--muted-foreground))}
+.nz-months small{font-size:11px}
+.nz-months .nz-sheet{padding:16px 20px 20px}
+.nz-sheet header,.nz-sheet article>div{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.nz-sheet header{font-size:16px;font-weight:500}
+.nz-sheet h4{font-size:13px;font-weight:600;margin:18px 0 8px}
+.nz-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+.nz-grid article{display:grid;gap:10px;border-radius:9px;padding:12px;background:hsl(var(--muted)/.55);font-size:12px}
+.nz-grid b{font-weight:500}
+.nz-meter{display:block;width:100%;height:5px;border-radius:8px;overflow:hidden;background:hsl(var(--foreground)/.09)}
+.nz-meter i{display:block;background:#22c55e;height:100%;border-radius:inherit}
+.nz-summary .nz-meter{width:80px;height:4px;margin-top:6px}
+@media(max-width:960px){.nz-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:760px){.nz-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.nz-summary small{font-size:10px}.nz-summary>div:nth-child(3){border:0}.nz-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:540px){.nz-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.nz-months .nz-sheet{padding:14px}.nz-picker{margin-inline:auto}.nz-picker>.nz-option,.nz-picker>[aria-disabled]{padding-inline:clamp(5px,2vw,10px)!important}.nz-grid article{padding:10px}}
+@media(max-width:340px){.nz-picker{border-radius:16px!important}.nz-summary small{font-size:10px}}
+</style>
+<script>
+(()=>{
+  'use strict';
+  if(window.__nzYears || window.__nezhaDetailEnhancerFetchPatched) return;
+  window.__nzYears=true;
+  // 读实际尺寸，使滑块在换行、缩放和切换主题后仍对齐选中项。
+  function slide(group,button){
+    group.classList.toggle('nz-picked',!!button);
+    if(!button) return;
+    const a=group.getBoundingClientRect(),b=button.getBoundingClientRect();
+    const coords={x:b.left-a.left-group.clientLeft,y:b.top-a.top-group.clientTop,w:b.width,h:b.height};
+    for(const [key,n] of Object.entries(coords)) group.style.setProperty('--nz-'+key,n+'px');
+  }
+  const server=()=>location.pathname.match(/^\/server\/(\d+)\/?$/)?.[1];
+  const duration=s=>[Math.floor(s/86400)+'d',Math.floor(s/3600)%24+'h',Math.floor(s/60)%60+'m'].filter(v=>!/^0[dh]$/.test(v)).join(' ');
+  const add=(parent,tag,text)=>{
+    const el=document.createElement(tag); el.textContent=text; parent.append(el); return el;
+  };
+  // daily 的日期已经按面板时区划分。首尾月份只统计查询窗口覆盖的秒数。
+  function render(panel,data){
+    const start=Date.parse(data.window_start),end=Date.parse(data.window_end);
+    const offset=Number(data.tz_offset||0)*1000;
+    const months=new Map();
+    for(const day of data.daily){
+      const key=day.date.slice(0,7);
+      months.set(key,(months.get(key)||0)+Number(day.online_seconds));
+    }
+    panel.replaceChildren();
+    const sec=Number(data.total_online_seconds);
+    // 统计区与原生页面保持四项一致。最后活跃时间和日期按面板时区展示。
+    const local=ts=>new Date(ts+offset).toISOString();
+    const range=local(start).slice(0,10)+' – '+local(end).slice(0,10);
+    const last=Date.parse(data.last_active);
+    const active=Number.isFinite(last)&&last>0?local(last):'';
+    const summary=add(panel,'div','');summary.className='nz-summary';
+    function meter(parent,rate){
+      const bar=add(parent,'div','');bar.className='nz-meter';
+      bar.setAttribute('aria-hidden','true');
+      add(bar,'i','').style.width=Math.min(100,Math.max(0,rate))+'%';
+    }
+    function stat(label,value,caption){
+      const cell=add(summary,'div','');
+      add(cell,'span',label);add(cell,'strong',value);
+      if(caption) add(cell,'small',caption);else meter(cell,data.online_rate);
+    }
+    stat('在线率',Number(data.online_rate).toFixed(1)+'%');
+    stat('累计在线',duration(sec),range);
+    stat('累计离线',duration(Math.max(0,(end-start)/1000-sec)),range);
+    stat('最后活跃',active.slice(11,19)||'—',active.slice(0,10)||'—');
+    const sheet=add(panel,'section','');
+    sheet.className='nz-sheet rounded-lg bg-card text-card-foreground shadow-md shadow-stone-200/50 ring ring-stone-200 dark:shadow-none dark:ring-stone-800';
+    const title=add(sheet,'header','');add(title,'div','每月在线时长');
+    add(title,'small','最近 '+data.days+' 天 · '+(data.timezone||'本地时间'));
+    let year,grid;
+    // 接口的零秒无法区分尚未接入与整月离线，保留原值并提示统计含义。
+    for(const [key,seconds] of [...months].sort().reverse()){
+      const [y,m]=key.split('-').map(Number);
+      const left=Math.max(start,Date.UTC(y,m-1,1)-offset);
+      const right=Math.min(end,Date.UTC(y,m,1)-offset);
+      if(!(right>left)) continue;
+      if(year!==y){
+        year=y;add(sheet,'h4',year+' 年');grid=add(sheet,'div','');grid.className='nz-grid';
+      }
+      const rate=Math.min(100,seconds*100000/(right-left));
+      const box=add(grid,'article',''),line=add(box,'div','');
+      add(line,'b',m+' 月');add(line,'span',rate.toFixed(1)+'%');
+      meter(box,rate);add(box,'b',duration(seconds));
+      box.title=local(left).slice(0,10)+' – '+local(right-1).slice(0,10);
+    }
+    if(!grid) add(sheet,'p','暂无月度数据');
+    else if([...months.values()].includes(0)){
+      const note=add(sheet,'small','0% 表示没有在线记录，可能包含接入监控前的时间。');
+      note.style.cssText='display:block;margin-top:14px';
+    }
+  }
+  function mount(selector,id){
+    const header=selector.parentElement, root=header.parentElement;
+    selector.classList.add('nz-picker');
+    const resize=new ResizeObserver(()=>slide(selector,buttons.find(b=>b.getAttribute('aria-pressed')==='true')));
+    resize.observe(selector);
+    const panel=add(root,'div',''); panel.className='nz-months'; panel.hidden=true;
+    let current=null, limit=0;
+    // 使用固定天数，和哪吒的 days 参数一致。上限由当前节点返回，不能从本次 days 推断。
+    const buttons=[1,3,10].map(year=>{
+      const b=add(selector,'button',year+' 年'); b.className='nz-option'; b.type='button'; b.disabled=true;
+      b.value=year*365; b.onclick=()=>query(Number(b.value)); return b;
+    });
+    function update(reason=''){
+      const guest=[...selector.children].some(el=>el.textContent.trim()==='7 天'&&el.getAttribute('aria-disabled')==='true');
+      for(const b of buttons){
+        b.disabled=!!reason||!!guest||Number(b.value)>limit;
+        b.title=reason||(guest?'登录后可查看长周期':b.disabled?'当前上限为 '+limit+' 天':'查看最近 '+b.value+' 天');
+      }
+    }
+    // 区分已经显示的周期与等待中的请求。等待时保持原内容和滚动条，不主动滚动页面。
+    let shown=0,pending=0;
+    function cancel(){
+      current?.abort(); current=null; pending=0;
+      buttons.forEach(b=>{
+        if(b.hasAttribute('aria-busy')) b.title='查看最近 '+b.value+' 天';
+        b.removeAttribute('aria-busy');
+      });
+    }
+    function reset(){
+      cancel(); shown=0;
+      root.classList.remove('nz-year-view'); panel.hidden=true; panel.replaceChildren();
+      slide(selector,null); buttons.forEach(b=>b.setAttribute('aria-pressed','false'));
+    }
+    // 先查一天确定上限。年视图加载失败时保留上一张有效报表。
+    async function query(days){
+      if(days===pending) return;
+      cancel();
+      if(days===shown) return;
+      pending=days;
+      const button=buttons.find(b=>+b.value===days);
+      if(button){
+        button.setAttribute('aria-busy','true');
+        button.title='正在加载在线历史…';
+      }
+      const task=current=new AbortController();
+      const timeout=setTimeout(()=>task.abort(),20000);
+      const get=async url=>{
+        const res=await fetch(url,{signal:task.signal,cache:'no-store'});
+        if(!res.ok) throw Error();
+        return res.json();
+      };
+      try{
+        const body=await get('/api/v1/server/'+id+'/online-history?days='+days);
+        if(task!==current||server()!==id) return;
+        if(!body.success) throw Error();
+        const d=body.data;
+        const max=Number(d.max_days || (await get('/api/v1/setting')).data?.config?.online_stats_days);
+        if(task!==current||server()!==id) return;
+        limit=Number.isInteger(max)&&max>0?max:0;
+        update(limit?'':'未获取到在线统计范围');
+        if(!button||button.disabled||+d.days!==days) return;
+        // 在文档外完成月卡构建。所有内容就绪后才一次性切换，可见区域不会短暂变空。
+        const next=document.createDocumentFragment();
+        render(next,d);
+        panel.replaceChildren(next); panel.hidden=false;
+        root.classList.add('nz-year-view'); shown=days;
+        buttons.forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
+        slide(selector,button);
+      }catch{
+        if(task!==current||server()!==id) return;
+        if(!button) update('无法读取在线统计范围，重新进入在线页重试');
+        else button.title='读取失败，已保留原视图，点击重试';
+      }finally{
+        clearTimeout(timeout);
+        if(task===current){current=null;pending=0;button?.removeAttribute('aria-busy');}
+      }
+    }
+    // 即使月卡尚未显示，也必须取消迟到的年度响应。
+    function native(e){
+      const option=e.target.closest('[aria-disabled]');
+      if(!option||option.parentElement!==selector||option.getAttribute('aria-disabled')==='true') return;
+      if(shown||pending>1) reset();
+      if(!limit) query(1);
+    }
+    selector.addEventListener('click',native,true); query(1);
+    return ()=>{reset();selector.removeEventListener('click',native,true);resize.disconnect();buttons.forEach(b=>b.remove());selector.classList.remove('nz-picker');panel.remove()};
+  }
+  let previous,node,dispose;
+  function sync(){
+    const id=server(), selector=id&&document.querySelector('.server-info [data-testid=days-selector]');
+    if(previous===selector&&node===id) return;
+    dispose?.(); previous=selector; node=id;
+    dispose=selector?mount(selector,id):null;
+  }
+  new MutationObserver(sync).observe(document.documentElement,{childList:true,subtree:true});sync();
+})();
+</script>
+
+<!-- 详情页 · 使用原图表展示最近一小时，网速图仅在缺少中间刻度时补线。 -->
+
+<script>
+(()=>{
+  'use strict';
+  // 旧油猴在 document-start 安装。检测到它时避免双重监听和重复按钮。
+  if(window.__nzCharts || window.__nezhaDetailEnhancerFetchPatched) return;
+  window.__nzCharts=true;
+  // 只在图表切换时访问当前主题的 QueryClient。前端结构不兼容时保留原图表。
+  // 读实际尺寸，使滑块在换行、缩放和切换主题后仍对齐选中项。
+  function slide(group,button){
+    group.classList.toggle('nz-picked',!!button);
+    if(!button) return;
+    const a=group.getBoundingClientRect(),b=button.getBoundingClientRect();
+    const coords={x:b.left-a.left-group.clientLeft,y:b.top-a.top-group.clientTop,w:b.width,h:b.height};
+    for(const [key,n] of Object.entries(coords)) group.style.setProperty('--nz-'+key,n+'px');
+  }
+  function clientFor(el){
+    const key=Object.keys(el).find(k=>k.startsWith('__reactFiber$'));
+    for(let f=el[key];f;f=f.return){
+      const c=f.memoizedProps?.client||f.memoizedProps?.value;
+      if(c?.getQueryCache && c?.setQueryData) return c;
+    }
+  }
+  function mount(group,id){
+    const day=[...group.querySelectorAll('.rounded-full.px-3')].find(e=>e.textContent.trim()==='1 天');
+    if(!day||group.textContent.includes('1 小时')) return;
+    const client=clientFor(day);
+    const btn=document.createElement('button'); btn.type='button'; btn.textContent='1 小时';
+    btn.className='nz-option nz-hour';
+    group.classList.add('nz-picker');
+    const resize=new ResizeObserver(()=>{if(btn.getAttribute('aria-pressed')==='true') slide(group,btn)});
+    resize.observe(group);
+    btn.disabled=!client||!!day.closest('[aria-disabled=true],.cursor-not-allowed,.opacity-40');
+    btn.title=btn.disabled?'请检查 TSDB、登录状态或主题兼容性':'显示最新采样之前的 60 分钟';
+    let slot=day;while(slot.parentElement!==group) slot=slot.parentElement;
+    group.insertBefore(btn,slot);
+    // 只变更当前节点的图表缓存，不改写全局 fetch，也不裁剪累计流量。
+    let unsubscribe,bridging=false,writing=false;
+    const saved=new Map();
+    function crop(query){
+      const [kind,node,metric,period]=query.queryKey;
+      const points=query.state.data;
+      if(writing||kind!=='server-metrics'||String(node)!==id||period!=='1d'||/transfer/.test(metric)||!Array.isArray(points)||!points.length) return;
+      const cut=Math.max(...points.map(p=>Number(p.ts)))-3600000;
+      const subset=points.filter(p=>p.ts>=cut);
+      if(!subset.length||subset.length===points.length) return;
+      const updatedAt=query.state.dataUpdatedAt;
+      writing=true;
+      try{
+        const shown=client.setQueryData(query.queryKey,subset,{updatedAt});
+        saved.set(query,{points,shown,updatedAt});
+      }finally{writing=false;}
+    }
+    function restore(){
+      unsubscribe?.(); unsubscribe=null;
+      // 仅还原本脚本裁剪过的版本，避免覆盖外部刚更新的数据。
+      for(const [query,item] of saved){
+        if(query.state.data===item.shown) client.setQueryData(query.queryKey,item.points,{updatedAt:item.updatedAt});
+      }
+      saved.clear();slide(group,null);btn.setAttribute('aria-pressed','false');
+    }
+    function native(e){if(!bridging&&e.target!==btn) restore();}
+    group.addEventListener('click',native,true);
+    btn.onclick=()=>{
+      if(unsubscribe||btn.disabled) return;
+      const cache=client.getQueryCache();
+      unsubscribe=cache.subscribe(event=>{if(event.type==='updated'&&event.action.type==='success') crop(event.query)});
+      cache.getAll().forEach(crop);
+      bridging=true;try{day.click()}finally{bridging=false}
+      slide(group,btn);btn.setAttribute('aria-pressed','true');
+    };
+    return ()=>{restore();group.removeEventListener('click',native,true);resize.disconnect();group.classList.remove('nz-picker');btn.remove()};
+  }
+  // 沿用 Recharts 原有的网格线和文字样式，缩放或量程变化时重新计算坐标。
+  function midline(svg){
+    const ticks=[...svg.querySelectorAll('text.recharts-cartesian-axis-tick-value:not(.nz-mid)')].filter(el=>/M\/s$/.test(el.textContent));
+    const lines=[...svg.querySelectorAll('.recharts-cartesian-grid-horizontal line:not(.nz-mid)')];
+    if(ticks.length!==2||lines.length<2){svg.querySelectorAll('.nz-mid').forEach(e=>e.remove());return;}
+    const [a,b]=ticks;
+    const y=(+a.getAttribute('y') + +b.getAttribute('y'))/2;
+    const value=(parseFloat(a.textContent)+parseFloat(b.textContent))/2;
+    if(!Number.isFinite(value)) return;
+    function copy(template){
+      const existing=svg.querySelector(template.localName+'.nz-mid');
+      if(existing) return existing;
+      const el=template.cloneNode(false);el.classList.add('nz-mid');template.parentNode.append(el);return el;
+    }
+    if(lines.length===2){
+      const line=copy(lines[0]);
+      for(const x of ['x1','x2']) line.setAttribute(x,lines[0].getAttribute(x));
+      line.setAttribute('y1',y);line.setAttribute('y2',y);
+    }else svg.querySelector('line.nz-mid')?.remove();
+    const label=copy(a);label.setAttribute('y',y);label.setAttribute('dy','0.355em');
+    const text=Number(value.toFixed(2))+'M/s';if(label.textContent!==text) label.textContent=text;
+  }
+  let last,node,dispose,frame;
+  function sync(){
+    frame=0;
+    const id=location.pathname.match(/^\/server\/(\d+)\/?$/)?.[1];
+    const group=id&&[...document.querySelectorAll('.server-info .rounded-full.bg-muted')].find(el=>el.textContent.includes('实时')&&el.textContent.includes('1 天'));
+    if(group!==last||node!==id){dispose?.();last=group;node=id;dispose=group?mount(group,id):null;}
+    if(group) document.querySelectorAll('.server-charts svg.recharts-surface').forEach(midline);
+  }
+  // 合并同一帧的 React 更新，避免重复创建按钮和图形。
+  function schedule(){if(!frame) frame=requestAnimationFrame(sync);}
+  new MutationObserver(schedule).observe(document.documentElement,{subtree:true,childList:true,characterData:true});
+  window.addEventListener('resize',schedule);schedule();
+})();
+</script>
+<!-- 哪吒详情增强结束 -->
