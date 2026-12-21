@@ -10,7 +10,7 @@
 
 本项目旨在通过精美的 UI 界面，在安卓系统（包括实体机、云手机）上完美运行 Nezha 探针。我们秉承“尽力而为”的原则：根据用户授予的权限，深度挖掘并展示系统数据，不强制授权，无恶意限制。                
 
-顺带做了个js添加了详情面板、一小时时长与流量监控的中间线。注意，先改脚本match网址哦.          
+     
 
 -----
 
@@ -49,3 +49,9 @@
 ### 🌟 如果这个项目对你有帮助，请给一个 Star！
 
 三方项目**Magisk 模式：** 如果你已获取 Root 权限，也可以使用原版更稳定有保障: [castula 制作的 Magisk 模块](https://github.com/castula/magisk_nezha-agent)。
+
+
+
+自定义代码（样式和脚本）:概览页的一小时时长,流量图表中线,流量统计,在线时长扩展
+<img width="1647" height="982" alt="image" src="https://github.com/user-attachments/assets/8f0780fa-1b6e-46f7-8fdc-d8d7b56c8d19" />
+<img width="1644" height="892" alt="image" src="https://github.com/user-attachments/assets/4f5f5da8-72bb-4ecc-9d39-6dafe094b53f" />
