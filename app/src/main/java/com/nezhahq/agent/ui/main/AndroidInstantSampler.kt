@@ -10,6 +10,10 @@ import com.nezhahq.agent.util.RootShell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import proto.Nezha.State_SensorTemperature
+
+internal fun previewTemperature(metrics: List<State_SensorTemperature>): String =
+    metrics.firstOrNull { it.name == "Battery" }?.let { "Battery ${it.temperature}°C" } ?: "N/A"
 
 internal class AndroidInstantSampler(
     context: Context,
@@ -60,7 +64,7 @@ internal class AndroidInstantSampler(
             appendLine("▸ TCP 连接: ${state.tcpConnCount}")
             appendLine("▸ UDP 连接: ${state.udpConnCount}")
             appendLine("▸ 进程数: ${state.processCount}")
-            appendLine("▸ 温度: ${state.temperaturesList.firstOrNull()?.let { "${it.name} ${it.temperature}°C" } ?: "N/A"}")
+            appendLine("▸ 温度: ${previewTemperature(state.temperaturesList)}")
             // GPU 信息
             val gpuName = hostInfo.gpuList.firstOrNull()
             appendLine("▸ GPU: ${gpuName ?: "N/A"}")

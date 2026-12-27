@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.TrafficStats
 import android.os.SystemClock
 import com.nezhahq.agent.util.Logger
+import com.nezhahq.agent.util.PermissionChecker
 import com.nezhahq.agent.util.RootShell
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,7 @@ class SystemStateCollector(
         /** /proc/net/tcp 等文件的字节读取缓冲区大小（8 KiB）。 */
         private const val NET_BUF_SIZE = 8192
 
+        private val networkStatsReader = NetworkStatsReader()
         private val DEFAULT_LOAD_AVERAGE = Triple(0.0, 0.0, 0.0)
         private val PRIVILEGED_TRAFFIC_SOURCES = listOf(
             TrafficSource.PRIVILEGED_PROC_NET_DEV,
@@ -172,7 +174,7 @@ class SystemStateCollector(
      * 选中的来源会保持稳定；短暂失败不会立刻切换计数域。确需切换时，网速采样器会先
      * 重新建立基线，因此不会把两个口径的累计值相减。
      */
-    private fun readNetworkTraffic(
+    private suspend fun readNetworkTraffic(
         isRootMode: Boolean,
         privilegedTraffic: TrafficCounters?
     ): TrafficReading? {
@@ -208,17 +210,19 @@ class SystemStateCollector(
     }
 
     @Suppress("DEPRECATION")
-    private fun readNetworkStats(): TrafficCounters? {
-        val manager = context.getSystemService(Context.NETWORK_STATS_SERVICE)
-            as? android.app.usage.NetworkStatsManager ?: return null
+    private suspend fun readNetworkStats(): TrafficCounters? {
+        // Capture only the application. The Binder call can outlive this runtime or UI preview.
+        val app = context.applicationContext
         val networkTypes = intArrayOf(
             android.net.ConnectivityManager.TYPE_WIFI,
             android.net.ConnectivityManager.TYPE_MOBILE,
             android.net.ConnectivityManager.TYPE_ETHERNET
         )
         val endMs = System.currentTimeMillis()
-        return networkStatsCounters(networkTypes) { networkType ->
+        return networkStatsReader.read(networkTypes, { PermissionChecker.checkUsageStatsPermission(app) }) { networkType ->
             runCatching {
+                val manager = app.getSystemService(Context.NETWORK_STATS_SERVICE)
+                    as? android.app.usage.NetworkStatsManager ?: return@runCatching null
                 manager.querySummaryForDevice(networkType, null, 0L, endMs)
                     ?.let { TrafficSnapshot(it.rxBytes, it.txBytes) }
             }.getOrNull()

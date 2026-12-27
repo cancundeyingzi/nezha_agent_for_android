@@ -44,7 +44,7 @@ internal class TrafficSourceSelector(
         require(toleratedFailures >= 0)
     }
 
-    fun read(
+    inline fun read(
         candidates: List<TrafficSource>,
         reader: (TrafficSource) -> TrafficCounters?
     ): TrafficReading? {
