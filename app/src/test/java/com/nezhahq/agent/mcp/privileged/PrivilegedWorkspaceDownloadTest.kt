@@ -29,6 +29,7 @@ class PrivilegedWorkspaceDownloadTest {
             val reader = HelperProtocol.Reader(ByteArrayInputStream(fixture.request.toByteArray()))
             assertEquals(binding, ScopedReadProtocol.decode(reader.payload(reader.header(setOf(Kind.READ_OPEN)))))
             assertTrue(fixture.closed)
+            fixture.diagnostic.awaitRead()
         }
     }
 
@@ -44,6 +45,7 @@ class PrivilegedWorkspaceDownloadTest {
             assertTrue(failure is WorkspaceFailure)
             assertEquals(0, fixture.request.size())
             assertTrue(fixture.closed)
+            fixture.diagnostic.awaitRead()
         }
     }
 
@@ -109,6 +111,7 @@ class PrivilegedWorkspaceDownloadTest {
             }.exceptionOrNull()
             assertTrue(failure is Exception)
             assertTrue(fixture.closed)
+            fixture.diagnostic.awaitRead()
         }
     }
 
@@ -139,6 +142,7 @@ class PrivilegedWorkspaceDownloadTest {
         }
     ) : HelperLauncher {
         val request = ByteArrayOutputStream()
+        val diagnostic = TestHelperStderr()
         var closed = false
         var authorityLive = true
         @Volatile var revoke: (() -> Unit)? = null
@@ -157,7 +161,7 @@ class PrivilegedWorkspaceDownloadTest {
                 override val expectedUid = uid
                 override val stdout = ByteArrayInputStream(output.toByteArray())
                 override val stdin = request
-                override val stderr = ByteArrayInputStream(ByteArray(0))
+                override val stderr = diagnostic
                 override fun acceptIdentity(hello: HelperProtocol.Hello) { assertEquals(uid, hello.uid) }
                 override fun requireReadGrant() { check(!closed) }
                 override fun retainReadGrant() = object : HelperReadGrant {

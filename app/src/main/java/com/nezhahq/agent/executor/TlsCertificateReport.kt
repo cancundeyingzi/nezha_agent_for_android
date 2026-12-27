@@ -37,10 +37,25 @@ internal fun goUtcTimestamp(instant: Date): String {
     return "${format.format(instant)} +0000 UTC"
 }
 
-/** The CN attribute of an X.500 distinguished name such as `CN=R3,O=Let's Encrypt,C=US`. */
-private fun commonName(distinguishedName: String): String? =
-    distinguishedName.split(",")
-        .map { it.trim() }
-        .firstOrNull { it.startsWith("CN=", ignoreCase = true) }
-        ?.substringAfter("=")
-        ?.trim()
+/** X500Principal.name is RFC 2253. Only unescaped commas and plus signs end an attribute. */
+internal fun commonName(distinguishedName: String): String? {
+    var index = 0
+    while (index < distinguishedName.length) {
+        val isCn = distinguishedName.startsWith("CN=", index, ignoreCase = true)
+        val value = if (isCn) StringBuilder() else null
+        if (isCn) index += 3
+        while (index < distinguishedName.length) {
+            val ch = distinguishedName[index++]
+            if (ch == ',' || ch == '+') break
+            val next = distinguishedName.getOrNull(index)
+            if (ch == '\\' && next != null && next in ",+\"\\<>;=# ") {
+                value?.append(next)
+                index++
+            } else {
+                value?.append(ch)
+            }
+        }
+        if (value != null) return value.toString()
+    }
+    return null
+}
