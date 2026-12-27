@@ -66,6 +66,15 @@ class TlsCertificateReportTest {
         assertEquals(certificate.notAfter.time / 1000, parsed!!.time / 1000)
     }
 
+    @Test
+    fun longIssuerCannotSplitTheRecordOrTruncateTheExpiry() {
+        val (issuer, expiry) = formatCertificateReport("a|b\n" + "证".repeat(4000), Date(0)).split("|")
+        assertTrue(issuer.startsWith("a b "))
+        assertTrue(issuer.toByteArray().size <= 8192)
+        assertTrue('\uFFFD' !in issuer)
+        assertEquals("1970-01-01 00:00:00 +0000 UTC", expiry)
+    }
+
     private fun fixtureCertificate(): X509Certificate {
         val keys = KeyStore.getInstance("PKCS12")
         TlsCertificateReportTest::class.java.getResourceAsStream("/monitor-localhost.p12").use {

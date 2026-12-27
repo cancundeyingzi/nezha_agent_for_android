@@ -181,7 +181,7 @@ class SystemStateCollector(
             when (source) {
                 TrafficSource.PRIVILEGED_PROC_NET_DEV -> privilegedTraffic
                 TrafficSource.INTERFACE_TRAFFIC_STATS -> readInterfaceTrafficStats()
-                TrafficSource.NETWORK_STATS -> readNetworkStats()?.let { TrafficCounters(it) }
+                TrafficSource.NETWORK_STATS -> readNetworkStats()
                 TrafficSource.TOTAL_TRAFFIC_STATS -> readTotalTrafficStats()?.let { TrafficCounters(it) }
                 TrafficSource.DIRECT_PROC_NET_DEV -> ProcNetDevReader.read()
             }
@@ -208,27 +208,21 @@ class SystemStateCollector(
     }
 
     @Suppress("DEPRECATION")
-    private fun readNetworkStats(): TrafficSnapshot? {
+    private fun readNetworkStats(): TrafficCounters? {
         val manager = context.getSystemService(Context.NETWORK_STATS_SERVICE)
             as? android.app.usage.NetworkStatsManager ?: return null
-        var rx = 0L
-        var tx = 0L
-        var hasSnapshot = false
         val networkTypes = intArrayOf(
             android.net.ConnectivityManager.TYPE_WIFI,
             android.net.ConnectivityManager.TYPE_MOBILE,
             android.net.ConnectivityManager.TYPE_ETHERNET
         )
-        for (networkType in networkTypes) {
-            val bucket = runCatching {
-                manager.querySummaryForDevice(networkType, null, 0L, System.currentTimeMillis())
-            }.getOrNull() ?: continue
-            if (bucket.rxBytes < 0L || bucket.txBytes < 0L) continue
-            rx = addWithoutOverflow(rx, bucket.rxBytes) ?: return null
-            tx = addWithoutOverflow(tx, bucket.txBytes) ?: return null
-            hasSnapshot = true
+        val endMs = System.currentTimeMillis()
+        return networkStatsCounters(networkTypes) { networkType ->
+            runCatching {
+                manager.querySummaryForDevice(networkType, null, 0L, endMs)
+                    ?.let { TrafficSnapshot(it.rxBytes, it.txBytes) }
+            }.getOrNull()
         }
-        return if (hasSnapshot) TrafficSnapshot(rx, tx) else null
     }
 
     private fun readTotalTrafficStats(): TrafficSnapshot? {

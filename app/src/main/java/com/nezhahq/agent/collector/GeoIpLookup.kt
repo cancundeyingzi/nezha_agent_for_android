@@ -17,15 +17,27 @@ internal class GeoIpLookup(
     private val familyTimeoutMillis: Long = 4_000,
     private val nowMillis: () -> Long = System::currentTimeMillis
 ) {
-    private val ipv4 = FamilyState()
-    private val ipv6 = FamilyState()
+    // Switch both families together. A probe that is still unwinding after a handover
+    // owns the old locks and cannot repopulate (or block) the new network's cache.
+    private class NetworkState {
+        val ipv4 = FamilyState()
+        val ipv6 = FamilyState()
+    }
+
+    @Volatile private var network = NetworkState()
+
+    fun invalidateNetwork() {
+        network = NetworkState()
+    }
 
     suspend fun fetch(): GeoIP? = coroutineScope {
-        val v4 = async { lookup(IpFamily.V4, ipv4) }
-        val v6 = async { lookup(IpFamily.V6, ipv6) }
+        val snapshot = network
+        val v4 = async { lookup(IpFamily.V4, snapshot.ipv4) }
+        val v6 = async { lookup(IpFamily.V6, snapshot.ipv6) }
         val a = v4.await()
         val b = v6.await()
-        if (a == null && b == null) null else GeoIP.newBuilder()
+        if (snapshot !== network || (a == null && b == null)) return@coroutineScope null
+        GeoIP.newBuilder()
             .setIp(IP.newBuilder().apply {
                 a?.let { setIpv4(it.ip) }
                 b?.let { setIpv6(it.ip) }

@@ -25,14 +25,34 @@ class HttpProbeTest {
     @get:Rule val logger = SilentLoggerRule()
 
     @Test fun actualHttpTaskReportsSuccessAndHttpFailure() = runBlocking {
-        for (code in listOf(204, 503)) LoopbackHttpServer { socket ->
+        for (code in listOf(204, 302, 304, 399, 400, 503)) LoopbackHttpServer { socket ->
             socket.getOutputStream().write("HTTP/1.1 $code Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
         }.use { server ->
             val result = withTimeout(5_000) { TaskExecutor.executeTask(task(server.url), RemoteCapabilities()) }
-            assertEquals(code == 204, result.successful)
+            assertEquals(code in 200..399, result.successful)
+            assertEquals(if (code < 400) "" else "HTTP $code", result.data)
+            assertTrue(result.delay >= 0f)
             assertEquals(1L, result.id)
             assertTrue(server.received.isCompleted)
         }
+    }
+
+    @Test fun invalidUrlsAndTransportFailuresNeverEchoRequestOrPeerText() = runBlocking {
+        for (url in listOf("ws://localhost/?token=secret", "http://user:secret@bad host/")) {
+            val result = TaskExecutor.executeTask(task(url), RemoteCapabilities())
+            assertFalse(result.successful)
+            assertEquals("Invalid HTTP or HTTPS URL", result.data)
+        }
+        LoopbackHttpServer { socket ->
+            socket.getOutputStream().write("not-a-status secret\r\n\r\n".toByteArray())
+        }.use { server ->
+            val result = withTimeout(5_000) {
+                TaskExecutor.executeTask(task(server.url + "?token=secret"), RemoteCapabilities())
+            }
+            assertFalse(result.successful)
+            assertEquals("HTTP request failed", result.data)
+        }
+        assertTrue(logger.messages.none { "secret" in it })
     }
 
     @Test fun cancellingAnActualHttpTaskClosesThePeerAndJoinsWellBeforeItsNetworkTimeout() = runBlocking {

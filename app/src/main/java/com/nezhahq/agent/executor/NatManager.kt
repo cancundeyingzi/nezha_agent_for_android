@@ -7,11 +7,14 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import okio.buffer
+import okio.sink
 import proto.Nezha
 import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -27,7 +30,9 @@ class NatManager internal constructor(
     private val stub: NezhaServiceCoroutineStub,
     private val streamId: String,
     private val host: String,
-    private val tcpConnector: TcpConnector
+    private val tcpConnector: TcpConnector,
+    private val drainTimeoutMillis: Long = 30_000,
+    private val writeTimeoutMillis: Long = 60_000
 ) {
     constructor(stub: NezhaServiceCoroutineStub, streamId: String, host: String) :
         this(stub, streamId, host, TcpConnector.shared)
@@ -61,17 +66,23 @@ class NatManager internal constructor(
                 connectToTarget()
                 Logger.i("NatManager: 已成功连接到本地目标")
 
-                // 3. 启动 Socket 读取协程
+                val heartbeat = launch { keepAliveLoop() }
                 launch(Dispatchers.IO) {
                     try {
-                        readLocalLoop()
+                        if (readLocalLoop()) {
+                            // TCP EOF only ends this direction. Let gRPC consume queued frames
+                            // and half-close the request before waiting for the peer to finish.
+                            heartbeat.cancelAndJoin()
+                            outputChannel.close()
+                            delay(drainTimeoutMillis)
+                        }
                     } finally {
                         this@session.cancel()
                     }
                 }
 
-                // 4. 单写者顺序写入 Socket；有界队列避免远端输入无限堆积。
-                launch(Dispatchers.IO) {
+                // 单写者顺序写入 Socket；有界队列避免远端输入无限堆积。
+                val writer = launch(Dispatchers.IO) {
                     try {
                         writeLocalLoop()
                     } finally {
@@ -79,12 +90,7 @@ class NatManager internal constructor(
                     }
                 }
 
-                // 5. 启动心跳保活协程
-                launch {
-                    keepAliveLoop()
-                }
-
-                // 6. 建立 IOStream 双向流持续接收数据（阻塞当前协程）
+                // 建立 IOStream 双向流持续接收数据（阻塞当前协程）
                 stub.iOStream(outputFlow()).collect { ioData ->
                     val bytes = ioData.data.toByteArray()
                     if (bytes.isNotEmpty()) {
@@ -92,7 +98,10 @@ class NatManager internal constructor(
                     }
                 }
 
-                // Dashboard端主动结束了gRPC流
+                // A clean RPC end may leave bytes queued for the socket. Bound the wait
+                // so resourceSessionScope closes a stalled socket before joining the writer.
+                inputChannel.close()
+                withTimeoutOrNull(drainTimeoutMillis) { writer.join() }
                 this@session.cancel()
             }
         } catch (e: CancellationException) {
@@ -115,7 +124,11 @@ class NatManager internal constructor(
             withContext(Dispatchers.IO) {
                 currentCoroutineContext().ensureActive()
                 socketInput = candidate.getInputStream()
-                socketOutput = candidate.getOutputStream()
+                // Socket.soTimeout only covers reads. Okio closes the socket if a write stalls,
+                // even if a full input queue prevents the RPC collector from seeing peer EOF.
+                socketOutput = candidate.sink().apply {
+                    timeout().timeout(writeTimeoutMillis, TimeUnit.MILLISECONDS)
+                }.buffer().outputStream()
             }
         } catch (e: Exception) {
             close()
@@ -132,7 +145,7 @@ class NatManager internal constructor(
         Logger.i("NatManager: 正在关闭 NAT 会话")
         inputChannel.close()
         try { socket?.close() } catch (_: Exception) {}
-        try { socketOutput?.close() } catch (_: Exception) {}
+        // Socket.close() interrupts its writer. Never flush the writer-owned buffer here.
         try { socketInput?.close() } catch (_: Exception) {}
         outputChannel.close()
         socket = null
@@ -140,12 +153,12 @@ class NatManager internal constructor(
         socketOutput = null
     }
 
-    private suspend fun readLocalLoop() = withContext(Dispatchers.IO) {
+    private suspend fun readLocalLoop(): Boolean = withContext(Dispatchers.IO) {
         val buffer = ByteArray(10240)
         try {
             while (!closed.get()) {
-                val bytesRead = socketInput?.read(buffer) ?: -1
-                if (bytesRead == -1) break
+                val bytesRead = socketInput?.read(buffer) ?: return@withContext false
+                if (bytesRead == -1) return@withContext !closed.get()
                 if (bytesRead > 0) {
                     sendToStream(ByteString.copyFrom(buffer, 0, bytesRead))
                 }
@@ -157,6 +170,7 @@ class NatManager internal constructor(
                 Logger.e("NatManager: 读取本地 Socket 数据异常 (Error=${e.javaClass.simpleName})")
             }
         }
+        false
     }
 
     private suspend fun keepAliveLoop() {

@@ -91,6 +91,54 @@ class GeoIpLookupTest {
         assertEquals(4, calls)
     }
 
+    @Test fun handoverDropsBothTheFreshAddressAndOtherFamilysBackoff() = runBlocking {
+        var changed = false
+        val lookup = GeoIpLookup(fetch = { family ->
+            when {
+                changed -> FetchResult(if (family == IpFamily.V4) "192.0.2.2" else V6, "JP")
+                family == IpFamily.V4 -> answer(family)
+                else -> null
+            }
+        }, nowMillis = { 1L })
+        repeat(3) { assertEquals(V4, lookup.fetch()!!.ip.ipv4) }
+        changed = true
+        assertEquals("", lookup.fetch()!!.ip.ipv6)
+        lookup.invalidateNetwork()
+        val refreshed = lookup.fetch()!!
+        assertEquals("192.0.2.2", refreshed.ip.ipv4)
+        assertEquals(V6, refreshed.ip.ipv6)
+        assertEquals("JP", refreshed.countryCode)
+    }
+
+    @Test fun oldNetworkCanNeitherBlockNorOverwriteNewResults() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var changed = false
+        val lookup = GeoIpLookup(fetch = { family ->
+            if (family == IpFamily.V6) null
+            else if (changed) FetchResult("192.0.2.2", "JP")
+            else { entered.complete(Unit); release.await(); answer(family) }
+        })
+        val old = async { lookup.fetch() }
+        try {
+            withTimeout(5_000) { entered.await() }
+            changed = true
+            lookup.invalidateNetwork()
+            val fresh = withTimeout(2_000) { lookup.fetch() }!!
+            assertEquals("192.0.2.2", fresh.ip.ipv4)
+            release.complete(Unit)
+            assertNull(old.await())
+            assertEquals(fresh, lookup.fetch())
+        } finally {
+            release.complete(Unit)
+            old.cancelAndJoin()
+        }
+    }
+
+    @Test fun scopedIpv6CannotBeUsedAsPublicGeoIp() {
+        assertNull(GeoIpCollector.validateIpForFamily("fe80::1%1", IpFamily.V6))
+    }
+
     private fun answer(family: IpFamily) = FetchResult(if (family == IpFamily.V4) V4 else V6, "ZZ")
     private companion object {
         const val V4 = "192.0.2.1"

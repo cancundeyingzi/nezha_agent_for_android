@@ -16,7 +16,13 @@ import java.util.TimeZone
  */
 internal fun tlsCertificateReport(certificate: X509Certificate): String {
     val issuer = certificate.issuerX500Principal.name
-    return "${commonName(issuer) ?: issuer}|${goUtcTimestamp(certificate.notAfter)}"
+    return formatCertificateReport(commonName(issuer) ?: issuer, certificate.notAfter)
+}
+
+internal fun formatCertificateReport(issuer: String, expires: Date): String {
+    // Bound the issuer only. Truncating the whole field would also truncate the expiry.
+    val safeIssuer = issuer.replace('|', ' ').replace('\r', ' ').replace('\n', ' ')
+    return truncateUtf8(safeIssuer, 8 * 1024).toString(Charsets.UTF_8) + "|" + goUtcTimestamp(expires)
 }
 
 /**

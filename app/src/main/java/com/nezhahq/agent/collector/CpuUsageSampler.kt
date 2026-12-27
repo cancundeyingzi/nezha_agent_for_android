@@ -8,7 +8,9 @@ internal class CpuUsageSampler {
 
     fun sample(line: String?): Double {
         val current = parse(line)
-        if (current == null) {
+        val previous = baseline
+        // Never subtract unlike layouts, e.g. when one shell response ends mid-line.
+        if (current == null || (previous != null && current.values.size != previous.values.size)) {
             if (consecutiveInvalidSamples++ >= MAX_TOLERATED_INVALID_SAMPLES) {
                 baseline = null
                 lastUsage = 0.0
@@ -18,7 +20,6 @@ internal class CpuUsageSampler {
         }
 
         consecutiveInvalidSamples = 0
-        val previous = baseline
         baseline = current
         if (previous == null || current.values.indices.any { current.values[it] < previous.values[it] }) {
             lastUsage = 0.0
@@ -39,16 +40,15 @@ internal class CpuUsageSampler {
         val fields = line.trim().split(WHITESPACE)
         if (fields.size < REQUIRED_FIELD_COUNT + 1 || fields[0] != "cpu") return null
 
-        val values = LongArray(COUNTER_COUNT)
+        val values = LongArray(minOf(COUNTER_COUNT, fields.size - 1))
         for (index in values.indices) {
-            val value = fields.getOrNull(index + 1)?.toLongOrNull()
-                ?: if (index >= REQUIRED_FIELD_COUNT) 0L else return null
+            val value = fields[index + 1].toLongOrNull() ?: return null
             if (value < 0L) return null
             values[index] = value
         }
 
         val total = values.fold(0L) { sum, value -> addWithoutOverflow(sum, value) ?: return null }
-        val idle = addWithoutOverflow(values[IDLE_INDEX], values[IOWAIT_INDEX]) ?: return null
+        val idle = addWithoutOverflow(values[IDLE_INDEX], values.getOrNull(IOWAIT_INDEX) ?: 0L) ?: return null
         return CpuCounters(values, total, idle)
     }
 

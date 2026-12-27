@@ -101,6 +101,7 @@ internal class AgentRuntime(
         },
         collectState = { stateCollector.getState(RootShell.isAuthorized()) },
         fetchGeoIp = fetchGeoIp,
+        invalidateGeoIp = GeoIpCollector::invalidateNetwork,
         awaitGpuName = gpuCollector.hardwareInfo::awaitName,
         currentGeoIpReporter = {
             val stub = grpcConnection.stub

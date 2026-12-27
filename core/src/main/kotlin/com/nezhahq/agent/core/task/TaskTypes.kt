@@ -25,6 +25,7 @@ object TaskTypes {
     const val FS_WRITE = 18L
     const val FS_DELETE = 19L
     const val FS_TRANSFER = 20L
+    const val UPGRADE_FROM_DASHBOARD = 21L
 
     val STREAM_TASKS: Set<Long> = setOf(TERMINAL, NAT, FILE_MANAGER)
 
@@ -36,6 +37,7 @@ object TaskTypes {
     private val UNSUPPORTED_ON_ANDROID: Set<Long> = setOf(
         TERMINAL_LEGACY,
         UPGRADE,
+        UPGRADE_FROM_DASHBOARD,
         REPORT_HOST_INFO,
         APPLY_CONFIG,
         SERVER_TRANSFER_APPLY

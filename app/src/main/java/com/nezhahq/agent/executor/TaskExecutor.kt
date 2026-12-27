@@ -18,13 +18,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import proto.Nezha.Task
 import proto.Nezha.TaskResult
 import java.io.Closeable
+import java.io.InterruptedIOException
 import java.security.cert.X509Certificate
+import javax.net.ssl.SSLException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -327,35 +330,38 @@ object TaskExecutor {
             when (task.type) {
                 // ── TaskType 1：HTTPGet 健康检查 + SSL 证书解析 ──────────────
                 TaskTypes.HTTP_GET -> {
-                    val url = parseHost(task.data)
-                    val start = System.currentTimeMillis()
+                    val url = parseHost(task.data).toHttpUrlOrNull()
+                        ?: return@withContext resultBuilder.setSuccessful(false)
+                            .setData("Invalid HTTP or HTTPS URL").build()
+                    val start = System.nanoTime()
                     val request = Request.Builder().url(url).build()
-                    // 使用 .use {} 确保 Response 在异常时也能正确释放，
-                    // 防止 OkHttp 连接池泄漏（原 response.close() 在异常路径下不会执行）
-                    monitoringClient.newCall(request).awaitResultWithin(MONITORING_CALL_TIMEOUT_MS) { response ->
-                        val delay = (System.currentTimeMillis() - start).toFloat()
-                        // 仅 HTTPS 连接有 handshake；明文探测上报空串
-                        val certData = (response.handshake?.peerCertificates?.firstOrNull() as? X509Certificate)
-                            ?.let(::tlsCertificateReport)
-                            .orEmpty()
-
-                        resultBuilder.setDelay(delay)
-                            .setSuccessful(response.isSuccessful)
-                            .setData(certData)
-                    }
+                    // A late callback must not mutate the builder handling a deadline.
+                    return@withContext monitoringClient.newCall(request)
+                        .awaitResultWithin(MONITORING_CALL_TIMEOUT_MS) { response ->
+                            val successful = response.code in 200..399
+                            val data = if (successful) {
+                                (response.handshake?.peerCertificates?.firstOrNull() as? X509Certificate)
+                                    ?.let(::tlsCertificateReport).orEmpty()
+                            } else {
+                                // The reason phrase can include a reflected URL.
+                                "HTTP ${response.code}"
+                            }
+                            TaskResult.newBuilder().setId(task.id).setType(task.type)
+                                .setDelay(elapsedMillis(start)).setSuccessful(successful).setData(data).build()
+                        }
                 }
 
                 // ── TaskType 2：ICMP Ping ────────────────────────────────────
                 TaskTypes.ICMP_PING -> {
                     val host = parseHost(task.data)
-                    val start = System.currentTimeMillis()
+                    val start = System.nanoTime()
                     val process = ProcessBuilder("ping", "-c", "1", "-w", "5", host).start()
                     var exitedNormally = false
                     try {
                         // exitValue 轮询兼容 API 23；不调用 API 26 才提供的带超时 waitFor。
                         val waitResult = processCompatibility.waitFor(process, timeoutMillis = 10_000)
                         exitedNormally = waitResult is ProcessWaitResult.Exited
-                        val elapsed = (System.currentTimeMillis() - start).toFloat()
+                        val elapsed = elapsedMillis(start)
                         val replied = waitResult is ProcessWaitResult.Exited && waitResult.exitCode == 0
                         // 进程已退出，输出只有几百字节，此时读取不会阻塞。
                         val roundTrip = if (replied) {
@@ -379,10 +385,10 @@ object TaskExecutor {
                         is HostPort.Result.Parsed -> parsed
                         is HostPort.Result.Invalid -> throw IllegalArgumentException(parsed.reason)
                     }
-                    val start = System.currentTimeMillis()
+                    val start = System.nanoTime()
                     try {
                         tcpConnector.connect(params.host, params.port, 5_000).use {
-                            val delay = (System.currentTimeMillis() - start).toFloat()
+                            val delay = elapsedMillis(start)
                             resultBuilder.setDelay(delay).setSuccessful(true)
                         }
                     } catch (cancelled: CancellationException) {
@@ -420,11 +426,20 @@ object TaskExecutor {
             throw cancelled
         } catch (e: Exception) {
             logTaskFailure(task.id, e)
-            resultBuilder.setSuccessful(false).setData(e.message ?: "Unknown error")
+            val message = if (task.type == TaskTypes.HTTP_GET) {
+                when (e) {
+                    is SSLException -> "HTTPS handshake or certificate verification failed"
+                    is InterruptedIOException -> "HTTP request timed out"
+                    else -> "HTTP request failed"
+                }
+            } else e.message ?: "Unknown error"
+            resultBuilder.setSuccessful(false).setData(message)
         }
 
         return@withContext resultBuilder.build()
     }
+
+    private fun elapsedMillis(startNanos: Long): Float = (System.nanoTime() - startNanos) / 1_000_000f
 
     private fun shouldLogUnsupportedType(type: Long): Boolean {
         synchronized(loggedUnsupportedTypes) {

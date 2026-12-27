@@ -50,6 +50,14 @@ shell runs with elevation, not whether the dashboard may ask for one.
 Shizuku 正在等待授权时不触发 Root 请求。无 Shizuku 服务且存在 su 时，Root 路径以限时
 `id -u` 校验确认 UID 0；失败后本次启用期间不再请求 su。需要重新选择后端时关闭并重新开启高权限模式。
 
+## 上游兼容范围
+
+对照 [Agent v2.13.0 的任务编号](https://github.com/nezhahq/agent/blob/v2.13.0/model/task.go)，
+本项目支持 Web 文件管理 v2 和受本地授权限制的 MCP 文件操作。
+面板下发的原生二进制更新（任务 21）与旧升级任务（任务 6）均标记为不支持。
+安卓端沿用 APK 安装与签名流程，不宣称实现面板升级握手。
+运行时的队列限制、切网处理和探测判定见 [运行时说明](docs/R1_RUNTIME.md)。
+
 ## Building
 
 ```bash
