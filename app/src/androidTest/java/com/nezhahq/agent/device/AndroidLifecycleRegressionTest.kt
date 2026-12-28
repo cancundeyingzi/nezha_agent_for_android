@@ -237,8 +237,12 @@ class AndroidLifecycleRegressionTest {
         assertEquals(1, fixture.liveRuntimes.get())
         assertEquals(stopCount, fixture.stops.get())
         assertTrue(AgentService.requestCapabilityRefreshIfRunning(application))
-        assertTrue(foregroundNotificationPresent())
+        // NotificationManager may publish the foreground notification after the task has stopped.
+        awaitCondition("foreground notification after Activity destruction") { foregroundNotificationPresent() }
+        assertEquals("Unexpected runtime restart", starts + 1, fixture.starts.get())
+        assertEquals(stopCount, fixture.stops.get())
         stopAndAwaitResources()
+        awaitAgentNotificationRemoval()
         assertEquals(stopCount + 1, fixture.stops.get())
     }
 
