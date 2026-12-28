@@ -10,9 +10,6 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -21,7 +18,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -527,31 +527,37 @@ fun ConfigScreenContent(
     }
 }
 
-// 日志单独订阅，频繁上报时只刷新控制台。最新一条始终是底部的第 0 项，
-// 避免缓冲区滚动淘汰时反复取消并重启指向旧下标的滚动动画。
 @Composable
 private fun ConsoleLogLines() {
-    val logs by Logger.logs.collectAsState()
-    val listState = rememberLazyListState()
-    // 去重更新会改变末条文本，即使条数和 id 不变也要跟随到最新内容。
-    LaunchedEffect(logs.lastOrNull()) {
-        if (logs.isNotEmpty()) listState.scrollToItem(0)
-    }
-    LazyColumn(
-        state = listState,
-        reverseLayout = true,
-        verticalArrangement = Arrangement.Top,
-        modifier = Modifier.fillMaxSize()
+    var visible by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    // 保留固定高度和滚动目标，离屏时不订阅日志，也不创建日志行。
+    Box(
+        Modifier.fillMaxSize()
+            .testTag("agent-log-viewport")
+            .onGloballyPositioned { visible = !it.boundsInWindow().isEmpty }
     ) {
-        items(items = logs.asReversed(), key = { it.id }) { entry ->
-            Text(
-                text = entry.text,
-                color = LgCyan400.copy(alpha = 0.8f),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                maxLines = 3,
-                modifier = Modifier.padding(vertical = 1.dp)
-            )
+        if (visible) {
+            val logs by Logger.logs.collectAsState()
+            // Logger 限制为 200 条。普通 Column 不复用已停用的惰性列表节点，
+            // 缓冲区淘汰首项时仍按 id 保留其余行。反向滚动的 0 始终对应最底部。
+            LaunchedEffect(logs.lastOrNull()) {
+                if (scroll.value != 0) scroll.scrollTo(0)
+            }
+            Column(Modifier.fillMaxSize().verticalScroll(scroll, reverseScrolling = true)) {
+                logs.forEach { entry ->
+                    key(entry.id) {
+                        Text(
+                            text = entry.text,
+                            color = LgCyan400.copy(alpha = 0.8f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            maxLines = 3,
+                            modifier = Modifier.padding(vertical = 1.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }

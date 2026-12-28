@@ -20,10 +20,13 @@ import android.view.ViewTreeObserver
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -137,6 +140,11 @@ class AndroidLifecycleRegressionTest {
         val pid = Process.myPid()
         val starts = fixture.starts.get()
         val stops = fixture.stops.get()
+        // Exercise the real console as the rolling buffer discards old entries.
+        val viewport = hasTestTag("agent-log-viewport")
+        compose.onNode(viewport, useUnmergedTree = true).performScrollTo()
+        val console = compose.onNode(hasScrollAction() and hasAnyAncestor(viewport), useUnmergedTree = true)
+        console.assertIsDisplayed()
         val runtimes = mutableListOf<WeakReference<*>>()
         reportResources("baseline", 0)
         for (cycle in 1..60) {
@@ -167,6 +175,9 @@ class AndroidLifecycleRegressionTest {
                 reportResources("afterGc", cycle, runtimes.count { it.get() != null })
             }
         }
+        console.assertIsDisplayed()
+        val axis = console.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        assertTrue("Expected a scrollable log buffer", axis.maxValue() > 0f)
     }
 
     // Assert resource ownership above. Heap size and pooled threads vary by ART and device,
