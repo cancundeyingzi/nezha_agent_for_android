@@ -469,8 +469,6 @@ fun ConfigScreenContent(
         }
 
         // ── 日志实时预览窗 ──
-        val logs by Logger.logs.collectAsState()
-
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -520,43 +518,41 @@ fun ConfigScreenContent(
                     )
                     .padding(LgConsolePadding)
             ) {
-                // 使用 LazyColumn 局部刷新日志列表，避免全量字符串拼接和全量重绘。
-                val lazyListState = rememberLazyListState()
-                // 滚动到底不能只看 size：Logger 去重命中时只改最后一条的文本、size 不变，
-                // 以 size 为 key 便不会滚到底。改为对“最后一条日志”敏感——LogEntry 是 data class，
-                // 无论新增（新 id）还是去重更新（同 id、文本追加 ×N），lastOrNull() 都会不相等而重触发。
-                val lastEntry = logs.lastOrNull()
-                LaunchedEffect(lastEntry) {
-                    if (logs.isNotEmpty()) {
-                        lazyListState.animateScrollToItem(logs.lastIndex)
-                    }
-                }
-                LazyColumn(
-                    state = lazyListState,
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    // 以 LogEntry.id 作为稳定且唯一的 key：缓冲区满后 removeAt(0) 让下标整体前移时，
-                    // 各条 id 不变，Compose 才能识别“同一条只是位置移动”，避免整列全量重绘。
-                    items(
-                        items = logs,
-                        key = { it.id }
-                    ) { entry ->
-                        Text(
-                            text = entry.text,
-                            color = LgCyan400.copy(alpha = 0.8f),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            // 单条日志不换行截断，保持终端风格
-                            maxLines = 3,
-                            modifier = Modifier.padding(vertical = 1.dp)
-                        )
-                    }
-                }
+                ConsoleLogLines()
             }
         }
 
         // 底部留白：为浮动 Pill 导航栏 + 系统导航栏留出足够滚动空间
         Spacer(modifier = Modifier.height(100.dp))
+    }
+}
+
+// 日志单独订阅，频繁上报时只刷新控制台。最新一条始终是底部的第 0 项，
+// 避免缓冲区滚动淘汰时反复取消并重启指向旧下标的滚动动画。
+@Composable
+private fun ConsoleLogLines() {
+    val logs by Logger.logs.collectAsState()
+    val listState = rememberLazyListState()
+    // 去重更新会改变末条文本，即使条数和 id 不变也要跟随到最新内容。
+    LaunchedEffect(logs.lastOrNull()) {
+        if (logs.isNotEmpty()) listState.scrollToItem(0)
+    }
+    LazyColumn(
+        state = listState,
+        reverseLayout = true,
+        verticalArrangement = Arrangement.Top,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(items = logs.asReversed(), key = { it.id }) { entry ->
+            Text(
+                text = entry.text,
+                color = LgCyan400.copy(alpha = 0.8f),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                maxLines = 3,
+                modifier = Modifier.padding(vertical = 1.dp)
+            )
+        }
     }
 }
 
