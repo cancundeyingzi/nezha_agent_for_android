@@ -222,8 +222,15 @@ class AndroidLifecycleRegressionTest {
         AgentService.startOrReload(application)
         awaitCondition("runtime started") { fixture.starts.get() == starts + 1 }
         val stopCount = fixture.stops.get()
-        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
-        compose.activityRule.scenario.close()
+        val scenario = compose.activityRule.scenario
+        // Background the real task and observe onStop before finishing the Activity.
+        // A synthetic moveToState(CREATED) sometimes left API 35 in RESUMED.
+        scenario.onActivity { activity ->
+            assertTrue("Android rejected backgrounding the task", activity.moveTaskToBack(true))
+        }
+        awaitCondition("background Activity reached onStop") { scenario.state == Lifecycle.State.CREATED }
+        scenario.close()
+        assertEquals(Lifecycle.State.DESTROYED, scenario.state)
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
         assertTrue(AgentServiceRunningState.canRequestReload())
