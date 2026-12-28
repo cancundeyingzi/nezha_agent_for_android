@@ -94,7 +94,7 @@ class RuntimeTcpDeadlineRegressionTest {
                         natPeer.accepted.await()
                         tcpPeer.closed.await()
                         connection.natHandshake.await()
-                        val result = connection.tcpResult.await()
+                        val result = connection.taskResult.await()
                         assertTrue(result.data, result.successful)
                         assertEquals(setOf("tcp.test", "nat.test"), setOf(hosts.receive(), hosts.receive()))
                     }
@@ -106,21 +106,32 @@ class RuntimeTcpDeadlineRegressionTest {
         }
     }
 
+    @Test fun optimizedIcmpLoopbackSurvivesRepeatedRuntimeStartup() = runBlocking {
+        // Exercise the optimized APK on ART. Output parser tests never construct a ping process.
+        repeat(3) {
+            val result = runSingleTask(TaskTypes.ICMP_PING, "127.0.0.1", RemoteCapabilities())
+            assertEquals(TaskTypes.ICMP_PING, result.type)
+            assertTrue("ICMP loopback failed: ${result.data}", result.successful)
+        }
+    }
+
+    private suspend fun runSingleTask(type: Long, data: String, grants: RemoteCapabilities): Nezha.TaskResult {
+        val task = Nezha.Task.newBuilder().setId(1).setType(type).setData(data).build()
+        val connection = ScriptedConnection(listOf(task))
+        val runtime = runtime(connection, TcpConnector(resolve = { loopback }), grants)
+        return try {
+            runtime.start()
+            withTimeout(15_000) { connection.taskResult.await() }
+        } finally { withTimeout(10_000) { runtime.stop() } }
+    }
+
     @Test fun workspaceTasksUseTheRealDispatcherAndApplicationWorkspace() = runBlocking {
         val workspace = java.io.File(deviceApplication.filesDir, "mcp-workspace").apply { mkdir() }
         val directory = java.io.File(workspace, java.util.UUID.randomUUID().toString()).apply { check(mkdir()) }
         val file = java.io.File(directory, "note.txt")
         val grants = RemoteCapabilities(fileManagerEnabled = true, mcpWriteEnabled = true,
             mcpDeleteEnabled = true, mcpWorkDirectory = directory.path, configQueryEnabled = true)
-        suspend fun call(type: Long, data: String): Nezha.TaskResult {
-            val task = Nezha.Task.newBuilder().setId(1).setType(type).setData(data).build()
-            val connection = ScriptedConnection(listOf(task))
-            val runtime = runtime(connection, TcpConnector(resolve = { loopback }), grants)
-            return try {
-                runtime.start()
-                withTimeout(15_000) { connection.tcpResult.await() }
-            } finally { withTimeout(10_000) { runtime.stop() } }
-        }
+        suspend fun call(type: Long, data: String) = runSingleTask(type, data, grants)
         try {
             val config = call(TaskTypes.REPORT_CONFIG, "")
             assertFalse("Plaintext must reject config query", config.successful)
@@ -166,7 +177,7 @@ class RuntimeTcpDeadlineRegressionTest {
     /** Only Dashboard transport is scripted; runtime, dispatcher, executor, NAT and sockets are real. */
     private class ScriptedConnection(private val tasks: List<Nezha.Task>) : GrpcConnection {
         @Volatile var closed = false
-        val tcpResult = CompletableDeferred<Nezha.TaskResult>()
+        val taskResult = CompletableDeferred<Nezha.TaskResult>()
         val natHandshake = CompletableDeferred<Unit>()
         override val transportMode = GrpcTransportMode.PLAINTEXT
         override val stub = NezhaServiceCoroutineStub(object : Channel() {
@@ -192,7 +203,7 @@ class RuntimeTcpDeadlineRegressionTest {
                 }
                 @Synchronized override fun sendMessage(value: ReqT) {
                     when (method) {
-                        "RequestTask" -> (value as Nezha.TaskResult).let { if (it.id == 1L) tcpResult.complete(it) }
+                        "RequestTask" -> (value as Nezha.TaskResult).let { if (it.id == 1L) taskResult.complete(it) }
                         "IOStream" -> natHandshake.complete(Unit)
                         "ReportSystemState" -> { pending.add(Nezha.Receipt.getDefaultInstance()); drain() }
                     }

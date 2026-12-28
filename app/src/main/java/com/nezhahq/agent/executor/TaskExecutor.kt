@@ -357,7 +357,17 @@ object TaskExecutor {
                 TaskTypes.ICMP_PING -> {
                     val host = parseHost(task.data)
                     val start = System.nanoTime()
-                    val process = ProcessBuilder("ping", "-c", "1", "-w", "5", host).start()
+                    // API 23 x86_64 ART can emit faulty code for the six-argument
+                    // filled-new-array/range emitted for ProcessBuilder's vararg overload.
+                    val command = ArrayList<String>(6).apply {
+                        add("ping")
+                        add("-c")
+                        add("1")
+                        add("-w")
+                        add("5")
+                        add(host)
+                    }
+                    val process = ProcessBuilder(command).start()
                     var exitedNormally = false
                     try {
                         // exitValue 轮询兼容 API 23；不调用 API 26 才提供的带超时 waitFor。
