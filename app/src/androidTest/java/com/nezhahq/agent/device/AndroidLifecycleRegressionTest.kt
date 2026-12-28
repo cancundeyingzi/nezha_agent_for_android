@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -44,6 +45,7 @@ import com.nezhahq.agent.service.AgentService
 import com.nezhahq.agent.service.AgentServiceRunningState
 import com.nezhahq.agent.service.AgentStopPhase
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
@@ -135,8 +137,9 @@ class AndroidLifecycleRegressionTest {
         val pid = Process.myPid()
         val starts = fixture.starts.get()
         val stops = fixture.stops.get()
+        val runtimes = mutableListOf<WeakReference<*>>()
         reportResources("baseline", 0)
-        for (cycle in 1..20) {
+        for (cycle in 1..60) {
             val connections = fixture.acceptedConnections.get()
             val registrations = fixture.registrations.get()
             AgentService.startOrReload(application)
@@ -146,6 +149,7 @@ class AndroidLifecycleRegressionTest {
                     fixture.registrations.get() > registrations
             }
             assertEquals(1, fixture.liveRuntimes.get())
+            runtimes += checkNotNull(fixture.latestRuntime)
             if (cycle == 1 || cycle % 5 == 0) reportResources("running", cycle)
 
             stopAndAwaitResources()
@@ -156,27 +160,50 @@ class AndroidLifecycleRegressionTest {
                     application.container.connectionState.connectionState.value == GrpcConnectionState.IDLE
             }
             reportResources("stopped", cycle)
+            if (cycle % 20 == 0) {
+                // Keep the ordinary stop sample separate from the explicit GC checkpoint.
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                Runtime.getRuntime().gc()
+                reportResources("afterGc", cycle, runtimes.count { it.get() != null })
+            }
         }
     }
 
     // Assert resource ownership above. Heap size and pooled threads vary by ART and device,
     // so preserve their trend in the instrumentation log without a brittle absolute limit.
-    private fun reportResources(phase: String, cycle: Int) {
+    private fun reportResources(phase: String, cycle: Int, retained: Int? = null) {
         val runtime = Runtime.getRuntime()
         val memory = Debug.MemoryInfo()
         Debug.getMemoryInfo(memory)
         val heapKiB = (runtime.totalMemory() - runtime.freeMemory()) / 1024
         val nativeKiB = Debug.getNativeHeapAllocatedSize() / 1024
         val threads = File("/proc/self/task").list()?.size ?: -1
-        val descriptors = File("/proc/self/fd").list()?.size ?: -1
+        val descriptors = File("/proc/self/fd").list()
+        val detail = if (phase == "baseline" || retained != null || cycle % 10 == 0) {
+            describeDescriptors(descriptors)
+        } else ""
         val open = fixture.acceptedConnections.get() - fixture.closedConnections.get()
         val listeners = fixture.registrations.get() - fixture.unregistrations.get()
         InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
             putString("agentResources",
                 "phase=$phase cycle=$cycle pid=${Process.myPid()} pssKiB=${memory.totalPss} " +
-                    "heapKiB=$heapKiB nativeKiB=$nativeKiB threads=$threads fd=$descriptors " +
-                    "runtimes=${fixture.liveRuntimes.get()} peers=$open listeners=$listeners")
+                    "heapKiB=$heapKiB nativeKiB=$nativeKiB threads=$threads fd=${descriptors?.size ?: -1} " +
+                    "runtimes=${fixture.liveRuntimes.get()} peers=$open listeners=$listeners" +
+                    (retained?.let { " retained=$it" } ?: "") + detail)
         })
+    }
+
+    private fun describeDescriptors(names: Array<String>?): String {
+        if (names == null) return ""
+        // The directory handle can close between list and readlink. Never log actual targets.
+        val targets = names.mapNotNull { name ->
+            runCatching { Os.readlink("/proc/self/fd/$name") }.getOrNull()
+        }
+        val sockets = targets.count { it.startsWith("socket:") }
+        val pipes = targets.count { it.startsWith("pipe:") }
+        val anonymous = targets.count { it.startsWith("anon_inode:") }
+        return " sockets=$sockets pipes=$pipes anon=$anonymous" +
+            " other=${targets.size - sockets - pipes - anonymous} unreadable=${names.size - targets.size}"
     }
 
     @Test fun finishingBackgroundActivityLeavesTheForegroundServiceRunningUntilExplicitStop() {
