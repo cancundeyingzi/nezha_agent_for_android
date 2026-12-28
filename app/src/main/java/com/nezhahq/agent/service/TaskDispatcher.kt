@@ -24,9 +24,9 @@ import proto.Nezha.Task
 import proto.Nezha.TaskResult
 
 /**
- * Owns the live capability grant and current MCP registration for one runtime.
- * Each run creates one task scope: workers, legacy results and traditional sessions survive its
- * replaceable RequestTask producer. MCP work and reservations belong only to that producer.
+ * Owns the live capability grants and current task registration for one runtime.
+ * Workers, legacy results and traditional IOStream sessions belong to the run's task scope.
+ * MCP work, file transfers and configuration queries belong to one RequestTask registration.
  */
 internal class TaskDispatcher(
     initialCapabilities: RemoteCapabilities,

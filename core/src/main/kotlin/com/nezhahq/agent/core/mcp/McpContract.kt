@@ -1,6 +1,6 @@
 package com.nezhahq.agent.core.mcp
 
-/** R1 wire DTOs. JSON field names are mapped explicitly by :app, not by reflection. */
+/** MCP task wire DTOs for types 15–19. The app maps JSON field names explicitly. */
 sealed interface McpRequest {
     val family: McpTaskFamily
 }

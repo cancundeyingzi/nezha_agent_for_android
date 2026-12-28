@@ -1,6 +1,6 @@
-# MCP FsList / FsRead 后端（DEV05）
+# MCP FsList / FsRead 后端
 
-Task16/17 沿用现有 DTO、严格 JSON 解析、`Successful` 语义和每任务 `app_process` 通道。`HelperMain` 注册 Exec、FsList、FsRead；文件处理器只产生 RESULT 帧。DEV08a 已将 `McpFsBackend` 接入 Runtime，当前准入、预算和撤权行为见 [R1_RUNTIME.md](R1_RUNTIME.md)。旧 FileManager 继续使用原协议。高权限启动器由 DEV06 提供，所有文件操作只发生在所选 helper 的实际 UID 下。
+Task 16、17 使用严格 JSON 解析、结构化 `successful` 语义和每任务 `app_process` 通道。`HelperMain` 的 v2 入口注册 Exec、FsList、FsRead，文件处理器通过 RESULT 帧返回结果。`McpFsBackend` 由 Runtime 调用，文件操作在所选 helper 的实际 UID 下执行。传统 Web 文件管理有独立的 v1/v2 会话，R2 工作目录操作也使用各自的后端。[运行时说明](R1_RUNTIME.md) · [R2 工作目录](R2_WORKSPACE.md)
 
 ## 路径与 fd
 
@@ -46,4 +46,4 @@ FsRead 的默认/零 length 为 1 MiB，正值超限限幅，负值业务拒绝�
 
 JVM 机制测试覆盖 lazy 超 5000 项、隐藏过滤、特殊文件名、symlink 元数据、逐项字节预算、期限内外、异常关闭、非普通 fd 拒绝且不 read、分段/空/EOF 外/精确 Long 偏移、Unicode 截断、Base64/hash、打开句柄后文件名替换、API23–25 guard、ABI flag、权限拒绝不启动、RESULT 帧和预算释放。测试不假调用 Android Os、不放宽 Android stub，也不引入 Robolectric/mock 库。
 
-主代理统一运行 Gradle、release/R8、lint、双审查和真实设备验证。真实 Android 必须检查目录改名后的锚点、文件/目录最终软链接（含 `/`、`/.`）、FIFO 非阻塞后拒绝、设备权限错误、5000 截断与完整 total、巨大 target 的编码预算、1 MiB 分段 hash/Base64、EOF 外偏移、debug/R8 的文件 RESULT、取消/超时后的 fd/helper 回收。API23–25 和高权限后端的设备证据仍需单独记录。
+DEV05 的历史设备结果见 [R1 实施与验证记录](R1_IMPLEMENTATION.md#dev05-本地与设备验证)。当前优化 APK 对不同 API 的目录枚举、文件读取和进程回收的覆盖见 [设备回归](DEVICE_REGRESSIONS.md)。

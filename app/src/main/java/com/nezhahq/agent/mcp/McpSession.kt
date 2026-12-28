@@ -332,7 +332,7 @@ internal class McpSession(
         }
     }
 
-    /** One bounded projection per registration; producing a report never occupies the RPC sender. */
+    /** At most one configuration query in flight per registration. A worker prepares the report. */
     suspend fun queryConfig(id: Long, report: () -> TaskResult) {
         val query = synchronized(lock) {
             if (closed || !sessionJob.isActive || queryActive || !capabilities().configQueryEnabled) null

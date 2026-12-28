@@ -1,6 +1,7 @@
 package com.nezhahq.agent.device
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.nezhahq.agent.BuildConfig
 import com.nezhahq.agent.collector.GpuCollector
 import com.nezhahq.agent.collector.GpuHardwareInfoCache
 import com.nezhahq.agent.core.model.AgentConfig
@@ -110,7 +111,7 @@ class RuntimeHttpCancellationRegressionTest {
             val firstHost = connection.firstHost.await()
             @Suppress("DEPRECATION")
             val installedVersion = deviceApplication.packageManager.getPackageInfo(deviceApplication.packageName, 0).versionName
-            assertEquals("2.5.0+android.0.11.1", installedVersion)
+            assertEquals(BuildConfig.VERSION_NAME, installedVersion)
             assertEquals(installedVersion, firstHost.version)
             assertEquals(0, firstHost.gpuCount)
             assertFalse(geoStopped.isCompleted)

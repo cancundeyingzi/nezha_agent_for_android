@@ -261,6 +261,7 @@ private fun hasReachedDeadline(nowNanos: Long, deadlineNanos: Long): Boolean =
  * - **TaskType 2 (ICMPPing)**：ICMP Ping 探测
  * - **TaskType 3 (TCPPing)**：TCP 端口连通性探测
  * - **TaskType 4 (Command)**：远程命令执行（带 2 小时超时保护）
+ * - **TaskType 7 (Keepalive)**：确认探针存活
  *
  * ## 安全说明
  * - HTTPGet 严格校验证书链和主机名，校验失败直接报告失败
@@ -335,6 +336,7 @@ object TaskExecutor {
                             .setData("Invalid HTTP or HTTPS URL").build()
                     val start = System.nanoTime()
                     val request = Request.Builder().url(url).build()
+                    // 总时限覆盖整个探测，协程取消时停止请求，由回调关闭 Response。
                     // A late callback must not mutate the builder handling a deadline.
                     return@withContext monitoringClient.newCall(request)
                         .awaitResultWithin(MONITORING_CALL_TIMEOUT_MS) { response ->
