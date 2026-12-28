@@ -8,6 +8,8 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
+import android.os.Bundle
+import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -41,6 +43,7 @@ import com.nezhahq.agent.grpc.GrpcConnectionState
 import com.nezhahq.agent.service.AgentService
 import com.nezhahq.agent.service.AgentServiceRunningState
 import com.nezhahq.agent.service.AgentStopPhase
+import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
@@ -126,6 +129,54 @@ class AndroidLifecycleRegressionTest {
         assertEquals(fixture.acceptedConnections.get(), fixture.closedConnections.get())
         assertEquals(GrpcConnectionState.IDLE, application.container.connectionState.connectionState.value)
         awaitAgentNotificationRemoval()
+    }
+
+    @Test fun repeatedServiceCyclesReleaseChannelsCallbacksAndNotifications() {
+        val pid = Process.myPid()
+        val starts = fixture.starts.get()
+        val stops = fixture.stops.get()
+        reportResources("baseline", 0)
+        for (cycle in 1..20) {
+            val connections = fixture.acceptedConnections.get()
+            val registrations = fixture.registrations.get()
+            AgentService.startOrReload(application)
+            awaitCondition("cycle $cycle opened a channel and registered a network listener") {
+                fixture.starts.get() == starts + cycle &&
+                    fixture.acceptedConnections.get() > connections &&
+                    fixture.registrations.get() > registrations
+            }
+            assertEquals(1, fixture.liveRuntimes.get())
+            if (cycle == 1 || cycle % 5 == 0) reportResources("running", cycle)
+
+            stopAndAwaitResources()
+            awaitAgentNotificationRemoval()
+            assertEquals(pid, Process.myPid())
+            awaitCondition("cycle $cycle completed shutdown") {
+                fixture.stops.get() == stops + cycle &&
+                    application.container.connectionState.connectionState.value == GrpcConnectionState.IDLE
+            }
+            reportResources("stopped", cycle)
+        }
+    }
+
+    // Assert resource ownership above. Heap size and pooled threads vary by ART and device,
+    // so preserve their trend in the instrumentation log without a brittle absolute limit.
+    private fun reportResources(phase: String, cycle: Int) {
+        val runtime = Runtime.getRuntime()
+        val memory = Debug.MemoryInfo()
+        Debug.getMemoryInfo(memory)
+        val heapKiB = (runtime.totalMemory() - runtime.freeMemory()) / 1024
+        val nativeKiB = Debug.getNativeHeapAllocatedSize() / 1024
+        val threads = File("/proc/self/task").list()?.size ?: -1
+        val descriptors = File("/proc/self/fd").list()?.size ?: -1
+        val open = fixture.acceptedConnections.get() - fixture.closedConnections.get()
+        val listeners = fixture.registrations.get() - fixture.unregistrations.get()
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("agentResources",
+                "phase=$phase cycle=$cycle pid=${Process.myPid()} pssKiB=${memory.totalPss} " +
+                    "heapKiB=$heapKiB nativeKiB=$nativeKiB threads=$threads fd=$descriptors " +
+                    "runtimes=${fixture.liveRuntimes.get()} peers=$open listeners=$listeners")
+        })
     }
 
     @Test fun finishingBackgroundActivityLeavesTheForegroundServiceRunningUntilExplicitStop() {
