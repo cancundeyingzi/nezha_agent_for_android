@@ -258,6 +258,7 @@ private fun hasReachedDeadline(nowNanos: Long, deadlineNanos: Long): Boolean =
  * - **TaskType 2 (ICMPPing)**：ICMP Ping 探测
  * - **TaskType 3 (TCPPing)**：TCP 端口连通性探测
  * - **TaskType 4 (Command)**：远程命令执行（带 2 小时超时保护）
+ * - **TaskType 7 (Keepalive)**：确认探针存活
  *
  * ## 安全说明
  * - HTTPGet 严格校验证书链和主机名，校验失败直接报告失败
@@ -330,8 +331,7 @@ object TaskExecutor {
                     val url = parseHost(task.data)
                     val start = System.currentTimeMillis()
                     val request = Request.Builder().url(url).build()
-                    // 使用 .use {} 确保 Response 在异常时也能正确释放，
-                    // 防止 OkHttp 连接池泄漏（原 response.close() 在异常路径下不会执行）
+                    // 总时限覆盖整个探测，协程取消时停止请求，由回调关闭 Response。
                     monitoringClient.newCall(request).awaitResultWithin(MONITORING_CALL_TIMEOUT_MS) { response ->
                         val delay = (System.currentTimeMillis() - start).toFloat()
                         // 仅 HTTPS 连接有 handshake；明文探测上报空串

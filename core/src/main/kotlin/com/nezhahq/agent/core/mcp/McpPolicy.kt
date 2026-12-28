@@ -12,7 +12,7 @@ enum class McpTaskFamily(val taskType: Long, val capability: RemoteCapability) {
     FS_DELETE(TaskTypes.FS_DELETE, RemoteCapability.MCP_DELETE)
 }
 
-/** R1 families installed in the Runtime's dedicated, registration-scoped MCP dispatcher. */
+/** Maps MCP tasks 15–19 to their families and required local grants. */
 object McpPolicy {
     fun family(taskType: Long): McpTaskFamily? = when (taskType) {
         TaskTypes.EXEC -> McpTaskFamily.EXEC

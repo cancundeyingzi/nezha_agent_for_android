@@ -15,17 +15,24 @@ and virtualization type.
 | Task | Switch | Notes |
 |:--|:--|:--|
 | HTTP GET, ICMP ping, TCP ping | — | monitoring probes, always available |
-| Shell command, interactive terminal | 允许面板远程执行命令 | also gates `@agent` virtual commands |
-| File browse, download, upload | 允许面板远程管理文件 | the app holds all-files access |
+| Shell command, interactive terminal, MCP Exec | 允许面板远程执行命令 | also gates `@agent` virtual commands |
+| Web file management, MCP list and read | 允许面板远程管理文件 | access depends on the selected execution identity and Android storage permissions |
+| MCP transfer download | 允许面板远程管理文件 | requires a saved MCP working directory |
+| MCP write and transfer upload | 允许面板远程管理文件 + 允许 MCP 写入和上传 | limited to the saved working directory |
+| MCP delete | 允许面板远程管理文件 + 允许 MCP 删除 | limited to the saved working directory. Recursive delete requires a separate grant. |
+| Read-only configuration query | 允许面板查询配置 | requires verified TLS and returns six allowlisted fields |
 | NAT / TCP forwarding | 允许面板内网穿透 | the device becomes a route into its network |
 
-三个开关默认关闭。收到请求时检查对应能力，短任务执行前再次读取最新授权。
-关闭能力不会重连 gRPC：新传统终端、文件管理和 NAT 请求会被拒绝，已建立的传统长会话继续到
-面板结束或连接关闭；受影响的活动 MCP Exec/FsList/FsRead 后端会被取消并等待清理。
-重新开启能力不会复活已撤销的 MCP 任务。
+远程能力默认关闭。在「高级特性」开启文件管理后，可以选择应用专用目录或保存已有的主共享存储子目录。
+工作目录限制 MCP 写入、删除和传输，传统 Web 文件管理和 MCP 列表、分段读取按执行身份与系统权限访问。
+目录选项、权限要求和限额见 [R2 工作目录](docs/R2_WORKSPACE.md)，查询字段见 [远程配置查询](docs/REMOTE_CONFIG_QUERY.md)。
 
-**Root and Shizuku** are separate from the switches above. They decide whether an already-permitted
-shell runs with elevation, not whether the dashboard may ask for one.
+保存授权后即时生效，gRPC 连接保持。传统终端、文件管理和 NAT 按最新授权接受新请求，已建立的传统长会话
+继续到面板结束或连接关闭。撤权会取消受影响且尚未完成的 MCP 操作，修改或清空工作目录也会撤销依赖旧目录的操作。
+已提交的文件变更会保留，恢复授权后需重新发起被取消的请求。
+
+**Root and Shizuku** select the execution identity for supported operations while the switches above
+control dashboard access. Legacy shell commands (Task 4) run as the app UID.
 
 连接配置以密文保存在应用私有目录，密钥由 Android Keystore 管理。此保护针对静态存储；
 如果应用进程被控制，正在使用的配置仍可能被读取。读取密钥或密文失败时保留原文件，
@@ -67,7 +74,7 @@ Dependency lock maintenance, OSV scans, CI artifacts and Dependabot installation
 ## Layout
 
 ```
-core/   Pure Kotlin. Configuration validation, remote-capability policy, the privileged-access
+core/   Pure Kotlin. Configuration validation, MCP contracts, remote-capability policy, privileged-access
         boundary. No Android SDK on its classpath, so these rules cannot start depending on a
         device. :app depends on :core, never the reverse.
 
@@ -77,6 +84,7 @@ app/
               StreamSessionManager 分别管理连接、上报、任务注册和传统流会话。
               keepalive/ 拥有 wake lock、悬浮窗、音频和占位 VPN 资源。
   executor/   Task handlers — commands, terminal, file manager, NAT.
+  mcp/        MCP 会话、执行辅助进程，以及工作目录操作与传输。
   collector/  Metric gathering, each with a non-privileged path and a privileged one.
   grpc/       Channel construction, authentication metadata, connection state.
   util/       RootShell and the shell protocol, configuration storage, logging.

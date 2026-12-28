@@ -1,6 +1,6 @@
 # R1 实施与验证记录
 
-用户于 2026-10-31 批准本轮实施计划。范围为必要稳定性修复、Task15 Exec、Task16 FsList、Task17 FsRead，以及 GPU 新旧协议兼容。Task12–14、18–20 继续明确返回 unsupported。
+本文记录 2026-10-31 批准实施的 R1 范围与当时的验证。该阶段交付必要稳定性修复、Task 15 Exec、Task 16 FsList、Task 17 FsRead，以及 GPU 新旧协议兼容。当时 Task 12–14、18–20 返回 unsupported。当前任务范围和验收入口见 [运行时说明](R1_RUNTIME.md) 和 [R2 工作目录](R2_WORKSPACE.md)。
 
 ## 固定基线
 

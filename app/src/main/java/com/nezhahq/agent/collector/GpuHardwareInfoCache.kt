@@ -21,7 +21,7 @@ internal class GpuHardwareInfoCache(
 
     fun start() { startIfNeeded() }
 
-    /** 会话等待首次成功，取消会话同时取消冷却计时。 */
+    /** 等待首次成功。会话取消时停止等待，进程级查询和重试冷却继续有效。 */
     suspend fun awaitName(): String {
         while (true) {
             currentCoroutineContext().ensureActive()

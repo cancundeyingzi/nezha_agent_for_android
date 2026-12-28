@@ -1,19 +1,19 @@
-# R1 MCP 公共协议与限额
+# MCP 公共协议与限额
 
-本文件记录 DEV03 提供的 DTO、解析器、编码器与准入规则。后续 DEV08a 已将 15–17 接入 Runtime 并从 unsupported 清单删除；当前会话、授权、预算和版本上报行为见 [R1_RUNTIME.md](R1_RUNTIME.md)。以下清单记录 R1 的范围。Task 12 和 Task 18–20 的现行约定见 [R2 能力与实测步骤](R2_WORKSPACE.md)。
+本文件记录 Task 15–19 共用的解析、结果编码与准入规则，并列出 R1 Task 15–17 的请求字段。Task 18–20 的工作目录与授权条件见 [R2 工作目录](R2_WORKSPACE.md)，Task 12 的字段和 TLS 要求见 [只读配置查询](REMOTE_CONFIG_QUERY.md)，会话归属见 [运行时说明](R1_RUNTIME.md)。
 
 固定参考为 Go Agent `c2b65ab6fa8926f3c7ed4ef3a0065fe003410237` 的 [model/task.go](https://github.com/nezhahq/agent/blob/c2b65ab6fa8926f3c7ed4ef3a0065fe003410237/model/task.go)、[mcp_exec.go](https://github.com/nezhahq/agent/blob/c2b65ab6fa8926f3c7ed4ef3a0065fe003410237/cmd/agent/mcp_exec.go)、[mcp_handlers.go](https://github.com/nezhahq/agent/blob/c2b65ab6fa8926f3c7ed4ef3a0065fe003410237/cmd/agent/mcp_handlers.go)，以及 Dashboard [v2.6.1/mcp_capability.go](https://github.com/nezhahq/nezha/blob/v2.6.1/controller/mcp_capability.go)。后续上游变更不自动改变本契约。
 
 ## 模块与公共入口
 
 - `core.mcp`：纯 Kotlin/JDK 的 DTO、业务检查、权限映射、非阻塞配额与幂等 lease；不依赖 Android、Gson、gRPC、OkHttp 或协程。
-- `app.mcp.McpRequestParser.parse(taskType: Long, data: String): McpParseResult`：只解析 Task15/16/17，返回原始、类型及数值范围已经验证的 DTO 和请求 UTF-8 字节数。随后必须调用 `McpRequestRules.prepare(request)`，获取规范化后的 DTO 或业务错误。
-- `app.mcp.McpResultEncoder.encode(id: Long, type: Long, result: McpResult): TaskResult`：显式编码三族结果并限制最终 Protobuf 大小。
+- `app.mcp.McpRequestParser.parse(taskType: Long, data: String): McpParseResult` 解析 Task 15–19，返回已核对字段类型、数值范围的 DTO 和请求 UTF-8 字节数。调用方再执行 `McpRequestRules.prepare(request)` 获取规范化后的 DTO 或业务错误。
+- `app.mcp.McpResultEncoder.encode(id: Long, type: Long, result: McpResult): TaskResult` 显式编码 Task 15–19 的五类结果，并限制最终 Protobuf 大小。
 - `McpResultEncoder.businessError(...)`、`parseFailure(...)`、`unsupported(...)`：分别构造业务失败、解析失败和未支持任务结果。
-- `McpPolicy.family/requiredCapability/denial`：R1 类型识别与实时授权检查，不改变旧路由。
+- `McpPolicy.family/requiredCapability/denial` 识别 Task 15–19 的任务族并检查实时授权。
 - `McpTaskAdmission.tryAcquire(family, requestBytes)`：非等待式准入；获得的 lease 同时拥有任务名额和请求字节。`tryReserveResult(serializedBytes)` 为最终结果另留字节，直到发送或丢弃。
 
-## 请求字段
+## Task 15–17 请求字段
 
 | 任务 | 字段与 Kotlin 类型 | 缺省与业务规则 |
 | --- | --- | --- |
@@ -26,11 +26,11 @@
 
 uint32 的负数字面量（包括 `-0`）、小数、指数、字符串、布尔值和超范围整数均为解析失败，不能先转浮点或限幅。FsRead 的数值严格解析为有符号 Int64，不经 Double；超 Long 范围为解析失败，范围内负值为业务失败。`Long.MAX_VALUE` offset 保持精确，后续读取不能通过未经检查的 `offset + length` 判断截断；应比较文件长度差值或检查加法溢出。
 
-未知 encoding 属于业务错误，固定返回 `unknown encoding`，不回显传入值。无目录范围沙箱；实际权限由 Android/Root/Shizuku 执行 UID 与现有显式授权决定。路径的 nofollow、非阻塞打开、实际 fd 普通文件校验及并发替换保护由后续实际文件后端落实，不能用 DTO 校验替代。
+未知 encoding 属于业务错误，固定返回 `unknown encoding`。Task 16、17 的绝对路径访问由本地文件管理授权和实际执行 UID 决定。文件后端负责 nofollow、非阻塞打开、实际 fd 上的普通文件校验及并发替换保护。[FsList / FsRead 后端](MCP_FS_BACKEND.md)
 
 ## 严格 JSON 与现有 JSON 栈的差异
 
-本工作包仅新增运行时依赖 `com.google.code.gson:gson:2.10.1`，不升级任何现有版本。Android `JSONObject` 会接受宽松语法和类型转换，且普通 JVM 单测中的 Android API 未 mock；Gson 的 `JsonReader/JsonWriter` 提供可在真实 JVM 上测试的流式适配。仅使用手写字段映射，不调用 Gson 反射 DTO、`toJson` 或 `fromJson`，core 不依赖 Gson。
+应用使用 `com.google.code.gson:gson:2.10.1` 的 `JsonReader/JsonWriter` 进行流式解析和编码。手写字段映射负责严格检查类型，可在宿主 JVM 上直接测试。core 模块只依赖 Kotlin/JDK。
 
 Gson 2.10.1 `isLenient=false` 仍可能接受引号内未转义控制字符、部分非标准转义和大小写混写的 TRUE/FALSE/NULL，解析前增加字符串、字面量及数字词法校验；JSON 文法、容器和字段继续由流式 reader 处理。该扫描不构造 JSON 树，也不记录原始内容。未知字段允许合法 JSON 小数及指数，已知整数字段仍单独拒绝这两种形式。
 
@@ -44,8 +44,6 @@ Gson 2.10.1 `isLenient=false` 仍可能接受引号内未转义控制字符、�
 - 已知字段 null 拒绝比 Go 的部分 null 零值行为更严格；空白 cmd、Android 绝对路径和 NUL 检查为业务检查。
 - 错误只包含固定类别和白名单字段名，不使用 reader 的动态 path、env 键、输入值或底层异常消息。解析器和编码器不写日志。
 
-新增依赖的 APK 增量必须在最终 Runtime 接线后，用相同 R8 配置实际构建测量；本轮没有可靠增量数据。当前新类未接线，可能被 R8 消除，因此不能用本阶段 release APK 的变化代表最终成本。
-
 ## 结果与 Protobuf 语义
 
 `Task.id/type` 为 protobuf uint64，Java API 使用 Long 位模式。所有结果直接透传原始 Long，包括设置最高位的值；从不把 id/type 放进 JSON、转 Double 或通过十进制字符串重建。
@@ -56,11 +54,11 @@ Gson 2.10.1 `isLenient=false` 仍可能接受引号内未转义控制字符、�
 | 权限拒绝、busy、notfound、能力不足、非法业务参数或 I/O 故障 | true | 对应族 JSON，`error` 非空 |
 | JSON/类型/整数范围解析失败 | false | 清理后的固定类别与字段说明 |
 | 编码内部失败或结果与任务族不匹配 | false | 固定合法 JSON：`{"error":"agent: failed to encode result"}` |
-| 未实现任务，包括 12–14、18–20 | false | 现有显式 unsupported 文本 |
+| 已知未实现的 Task 13（应用配置）、Task 14（迁移） | false | 显式 unsupported 文本 |
 
-非零 exit 和 timeout 本身不强制 error；这是固定上游的命令结果语义。旧 Task4 的授权失败、退出码及文本协议完全不变，不能复用其 successful 判断来编码 Task15。
+Task 15 的非零退出码和超时仍可作为有效业务结果。传统 Task 4 用 `successful` 表示命令是否成功完成，并沿用文本结果。
 
-输出字段显式对应上游：Exec 的 `exit_code/stdout/stderr/duration_ms` 必写，`*_truncated/timed_out/error` 按需；FsEntry 的 type 为 `file/dir/symlink/special`，size/mtime 用 Long，mtime 为 Unix 秒；FsList 包含 entries 和可选 truncated/total/error。FsRead 的 size 是**本段原始字节数**，sha256 是**同一原始段**的散列，不能用整个文件或 Base64 文本计算。
+Exec 总是写入 `exit_code/stdout/stderr/duration_ms`，按需写入 `*_truncated/timed_out/error`。FsEntry 的 type 为 `file/dir/symlink/special`，size/mtime 用 Long，mtime 为 Unix 秒。FsList 包含 entries 和可选 truncated/total/error。FsRead 的 size 与 sha256 均以本段原始字节为准。FsWrite 返回 `size` 和 `sha256`，FsDelete 返回已确认的 `deleted_count`，两者按需写入 `error`。
 
 单个**最终序列化 Protobuf TaskResult** 最大 3145728 字节（3 MiB），包含 uint64 元数据、JSON 转义、数据字段标签/长度与 successful；Dashboard/Android 默认 gRPC 4 MiB 接收限额留有余量。编码器预留 protobuf 包络及长度 varint 的空间，再用有界 Writer 按输出 UTF-8 字节累计；控制字符可能变成六字节 `\uXXXX`，写到上限立即停止，不先生成可能达 12 MiB 的 JSON 字符串。最后再次检查 `serializedSize`。
 
@@ -69,6 +67,7 @@ Gson 2.10.1 `isLenient=false` 仍可能接受引号内未转义控制字符、�
 - Exec 保留真实 exit_code、duration_ms、timed_out；被丢弃的非空输出设置对应截断标记，输出清空，已有截断标记保留。
 - FsList 返回 error、truncated=true，保留 total；entries 清空代表结果已丢弃，error 必须存在，不能误报为空目录成功。
 - FsRead 返回 error、truncated=true、空 content、size=0，移除原段 sha256；不能把原大小或散列配给空内容而伪造读取成功。
+- FsWrite 返回 error、size=0 和空 sha256。FsDelete 返回 error，保留已确认的 deleted_count。
 
 业务错误中的 message 由后续调用者提供，必须使用经过清理的稳定文案，不直接传 `Throwable.message`、命令、环境变量、stdin、文件正文或完整敏感路径。枚举 code 供本地判断，线协议保持上游 error 字符串，不额外添加私有字段。
 
@@ -79,28 +78,21 @@ Gson 2.10.1 `isLenient=false` 仍可能接受引号内未转义控制字符、�
 | 单个原始请求 UTF-8 字节 | 1048576（1 MiB） |
 | FsList 保留目录条目 | 5000（仍须另限保留字节与枚举时间） |
 | Exec 活动任务 | 2 |
-| FsList + FsRead 合计活动任务 | 2 |
+| Task 16–19 合计活动文件任务 | 2 |
 | MCP 保留请求总字节 | 4194304（4 MiB） |
 | MCP 结果缓冲总字节 | 6291456（6 MiB） |
 | 单个最终 TaskResult | 3145728（3 MiB） |
 
 字节预算用减法判断剩余量，避免 Long 加法溢出；负大小返回 InvalidSize/InvalidRequestSize，资源耗尽返回 Busy，不能混为非法输入。lease 实现 AutoCloseable 并通过原子状态幂等释放，完成、取消和会话清理可重复 close。预算按保留的线协议字节计费，不代表 JVM 堆内存估算。
 
-以上是公共规则，尚未接线即不产生实际调度限额。后续 Runtime 须在入口尝试准入，并将 MCP 分派给独立任务路径；禁止让原有 8 个短任务 worker 等待长命令名额。预算属于当前任务流/会话；旧会话结果不得发往新连接。请求 lease 持有到执行与清理结束，结果 lease 持有到发送/丢弃完成，异常、取消与旧会话替换都必须释放。
+Runtime 在 `McpSession` 入口检查实时授权并独立准入，执行前再复核权限。`busy` 使用对应任务族的业务结果编码。请求 lease 保留到执行、清理和结果交接完成，结果 lease 保留到发送或丢弃。会话替换会释放旧预算，旧结果留在原会话。Task 12 和 Task 20 使用各自的准入与传输路径。[运行时说明](R1_RUNTIME.md)
 
-## 后续接线清单
+## 版本上报与面板门槛
 
-1. Runtime 识别 15–17，在路由处和真正执行前调用 `McpPolicy.denial`；撤权取消对应活动任务。先得出有效 DTO/业务错误，解析错误仍返回 false；实际执行前必须完成 `McpRequestRules.prepare`。
-2. 独立于旧短任务 worker 的 MCP 入口调用 `McpTaskAdmission.tryAcquire`，busy 用同族业务结果编码；保留请求与结果都纳入总字节预算，按当前会话拥有并取消。
-3. 只有实际处理器安装后，从 `TaskTypes.isKnownUnsupportedOnAndroid` 清单删除 15–17，并调整直接旧执行器相关断言；12–14、18–20 继续 unsupported。
-4. 每任务 `app_process` helper 复用 DTO 与严格协议；执行 UID、nonce、控制 EOF、独立 session/process group、期限和 kill/回收由后续管道负责，不新增 Service 或配置。结果编码前限制原始输出、目录条目保留量和执行时间，不能只靠最终编码器限幅。
-5. API23–25 FsList 返回明确能力错误；API26+ 才接入已打开目录 fd 锚定的流式枚举。FsRead 在实际执行 UID 下完成 nofollow、非阻塞打开和普通文件 fd 校验。
-6. AgentRuntime 使用已安装 APK 的 `versionName` 填写真实节点的 `Host.version`。
-
-Dashboard v2.6.1 的 `compareSemver/semverParts` 去掉可选的 `v` 前缀和 `-`、`+` 后缀，比较前三段数字。因此 `2.5.0+android.0.11.1` 按 `2.5.0` 判断，高于 MCP 入口门槛 `2.1.0`。Android 端支持 Task15–17，未实现的任务返回 unsupported。
+AgentRuntime 使用已安装 APK 的 `versionName` 填写真实节点的 `Host.version`。Dashboard v2.6.1 的 `compareSemver/semverParts` 去掉可选的 `v` 前缀和 `-`、`+` 后缀，比较前三段数字。当前 `2.5.0+android.0.11.2` 按 `2.5.0` 判断，高于 MCP 入口门槛 `2.1.0`。
 
 ## 固定测试与验证范围
 
 core 的版本 fixture 锁定 v2.6.1 比较规则，测试直接移植该版本的比较算法；app 的 `mcp/r1` fixture 固定任务号、请求及结果字段，manifest 记录上游 SHA。单测覆盖严格类型/null、缺省/0、uint32 最大/溢出、Long 边界/精度、未知字段/深度/尾随内容、1023/1024/1025 字符数字及长指数兼容跳过、原始请求计费、Unicode/控制字符、最高位 id/type、Task4 与 Task15 语义、权限/unsupported、最终 Protobuf 大小、转义放大、内部编码失败及配额/并发/重复释放。涉及旧执行器日志的测试沿用 SilentLoggerRule，不新增 Android mock 或 Robolectric。
 
-建议统一执行 `:core:test :app:testDebugUnitTest`，然后在实际 Runtime/后端接线后执行 R8、lint、API23–25/API26+ 和普通/Root/Shizuku 设备验证，以及本地 Dashboard v2.6.1 联调。本文件的 fixture 和 JVM 测试不能替代真实设备执行、撤权取消、进程组回收或最终 APK 体积测量。
+执行 `:core:test :app:testDebugUnitTest` 可检查契约和调度机制。R8、lint 及不同系统和权限模式的验证范围见 [构建与测试包](R1_BUILD.md) 和 [设备回归](DEVICE_REGRESSIONS.md)。

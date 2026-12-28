@@ -21,9 +21,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Nezha 文件管理器（TaskType 11）。
  *
- * 本类只负责 IOStream 上的协议状态机；字节从哪里读（[DownloadFileSource]）、
- * 上传内容如何落到目标路径（[UploadTargetWriter]）、高权限 Shell 是否可用
- * （[PrivilegedFileShell]）都由协作者决定。
+ * IOStream 默认使用旧版协议。协商到 v2 后，目录列表分页发送，下载使用显式数据帧和结束帧。
+ * 文件读取、上传落盘和高权限访问分别交给 [DownloadFileSource]、[UploadTargetWriter] 和
+ * [PrivilegedFileShell]。
  */
 class FileManager internal constructor(
     private val context: Context,

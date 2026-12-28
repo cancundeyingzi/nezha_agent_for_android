@@ -1,6 +1,6 @@
 # R1 MCP 运行时
 
-Runtime 支持既有 Task 15–17。R2 新增 Task 12 只读配置查询和 Task 18–20 工作目录文件操作，能力取决于本地授权、执行身份和文件系统。Task 13、14 继续拒绝。见 [R2 能力与实测步骤](R2_WORKSPACE.md)。
+Runtime 支持 Task 15–17，以及 R2 的 Task 12 只读配置查询和 Task 18–20 工作目录操作。Task 12 要求本地授权和已验证的 TLS 连接。工作目录操作取决于本地授权、执行身份和文件系统。Task 13、14 继续拒绝。[R2 能力与实测步骤](R2_WORKSPACE.md) · [只读配置查询](REMOTE_CONFIG_QUERY.md)
 
 ## 组件与作用域
 
@@ -9,7 +9,7 @@ Runtime 支持既有 Task 15–17。R2 新增 Task 12 只读配置查询和 Task
 | `AgentRuntime` | 不可变配置快照、根 `SupervisorJob`、start/stop 状态、keepalive、helper owner、上传残留清理和 shutdown coordinator；负责装配平台采集器、gRPC 与执行器 |
 | `ConnectionSupervisor` | 完整连接尝试、状态发布、认证/TLS 错误识别及退避；仅本次尝试首次有效状态回执重置退避 |
 | `MetricReporter` | 初始主机上报、状态流；GeoIP 借用根 scope 异步获取和补报，原子替换最新 Job，旧 completion 只清自己的引用 |
-| `TaskDispatcher` | 读取应用级已发布授权并管理当前 MCP 引用；外层 task scope、8 个探测 worker/64 条队列、2 个传统命令 worker/16 条队列、legacy 结果通道、MCP 注册和路由 |
+| `TaskDispatcher` | 读取应用级已发布授权并管理当前 MCP 和传输会话；外层 task scope、8 个探测 worker/64 条队列、2 个传统命令 worker/16 条队列、legacy 结果通道和任务路由 |
 | `StreamSessionManager` | 每个外层 task scope 一份，显式借用该 scope；传统 terminal/NAT/file 解析、配额、启动与 lease 释放，不自建后台 scope |
 
 ```mermaid
@@ -22,6 +22,7 @@ flowchart TD
     tasks --> legacy[传统 terminal / NAT / file 会话]
     tasks --> producer[可替换 RequestTask producer]
     producer --> mcp[本次 MCP registration / 后端任务 / 结果预留]
+    producer --> transfer[本次 Task 20 传输会话 / IOStream]
 ```
 
 传统流配额仍为总计 36，terminal 2、NAT 32、file 2，StreamID 不超过 256 UTF-8 字节，NAT Host 不超过 1024 字节。配额 acquire、会话 launch 和 completion 释放登记之间没有挂起点。取消到达时即使会话体未运行，也由 Job completion 归还 lease。
@@ -78,11 +79,13 @@ API 23 的普通本地终端在 bootstrap 前捕获原始 Java Process 退出证
 
 ## MCP 与能力更新
 
-每次 `RequestTask` 注册都有独立 `McpSession`：最多 2 个 Exec，FsList/FsRead 合计最多 2 个；收到请求时立即准入，容量已满便回传同族 `busy`，不进入旧 8 个短任务 worker。请求以原 JSON 的实际 UTF-8 字节计费，单条上限 1 MiB、会话合计 4 MiB，准入 lease 保留到协调任务完成结果交接或丢弃。
+每次 `RequestTask` 注册都有独立 `McpSession`。Task 15 最多 2 个 Exec，Task 16–19 合计最多 2 个文件任务。收到请求时立即准入，容量已满便回传同族 `busy`，无需排入短任务队列。请求以原 JSON 的实际 UTF-8 字节计费，单条上限 1 MiB、会话合计 4 MiB，准入 lease 保留到协调任务完成结果交接或丢弃。
 
-结果的最终 protobuf 上限为 3 MiB，会话预算为 6 MiB。helper transport 在分配 RESULT payload 前预留预算；解析错误、内部错误、撤权和忙响应也先预留 1024 字节再编码。预算等待器按代次广播释放通知，关闭会话唤醒全部等待者。容量为 4 的 Owned 队列持有预算，出站通过单个 flow 直接公平选择旧结果或本会话结果；直到 gRPC 的真正 collector 完成发送或丢弃才归还预算。
+MCP 任务结果的最终 protobuf 上限为 3 MiB，会话预算为 6 MiB。helper transport 在分配 RESULT payload 前预留预算。解析错误、内部错误、撤权和忙响应也先预留 1024 字节再编码。预算等待器按代次广播释放通知，关闭会话唤醒全部等待者。容量为 4 的 Owned 队列持有预算，出站通过单个 flow 公平选择传统结果、MCP 结果和配置查询回执。gRPC collector 完成发送或丢弃后归还 MCP 结果预算。
 
-准入登记、永久撤权标记和正常结果发布由同一把锁决定。后端 child 在登记后才启动，执行前再查最新授权；关闭 Shell 或 File 权限会取消对应的活动 MCP 后端，并等待其清理/交接，然后在会话仍有效时只回一次同族 `permission_denied`。重新开启权限不会复活旧任务。授权更新不等待网络或结果预算；已经发布的正常结果保留。helper lease 的关闭可能只完成异步清理票交接，不代表所有原生进程已退出。
+准入登记、撤权标记和结果发布由同一把锁决定。后端任务在登记后才启动，执行前再查最新授权。撤回对应权限会取消受影响的 MCP 任务，切换工作目录会使旧目录的写入、删除和传输授权失效。已提交的变更保留回执，递归删除中断时保留已确认数量，无法确认的高权限提交可返回 `commit_unconfirmed`。重新开启权限后需发起新请求。授权更新先标记撤权，再由 Runtime 异步等待清理。helper lease 关闭时，原生进程的回收仍可能由清理票持有。
+
+Task 12 每个注册同时只处理一个查询，忽略请求正文，在发回结果前再次核对授权代次和 5 秒期限。Task 20 每个注册最多接受两路活动传输，数据经独立 IOStream 发出。两者随各自的 `RequestTask` 注册结束，传统终端、NAT 和 Web 文件管理会话由外层 scope 持有。
 
 应用级配置仓库在持久化成功后同步发布授权和撤权标记，再由任务作用域取消并等待 MCP 后端退出。更新与 ViewModel 生命周期分离，也无需向 Service 重新发送启动指令。传统请求在路由时检查最新能力，已排队短任务在执行时再次读取；已建立的传统长会话按原协议继续。异步 outgoing 和任务处理捕获所属 registration，禁止通过当前 MCP 指针将旧结果或回调路由到后继注册。
 
@@ -104,7 +107,7 @@ MCP Launcher 按 Runtime 的 `config.rootMode` 选择一次。普通模式不发
 
 UI 模拟器由 `AppContainer` 中独立的 `SimulatorSessionStore` 管理。`requestStop(id)` 同步关准入并请求异步清理，`stopAndAwaitTermination(id)` 才等待会话 Job 和全部已登记原生连接；失败时保留相同对象与 STOPPING 槽。ViewModel 销毁只请求清理，槽的释放不依赖旧 UI scope 存活，也不使用 Service 的 gate。
 
-真实节点直接将已安装 APK 的 `versionName` 写入 `Host.version`。当前值为 `2.5.0+android.0.11.1`，其中 `2.5.0` 对应上游版本，`0.11.1` 对应 Android 客户端版本。模拟节点使用各自生成的版本号。
+真实节点直接将已安装 APK 的 `versionName` 写入 `Host.version`。当前值为 `2.5.0+android.0.11.2`，其中 `2.5.0` 对应上游版本，`0.11.2` 对应 Android 客户端版本。模拟节点使用各自生成的版本号。
 
 ## 验证边界
 

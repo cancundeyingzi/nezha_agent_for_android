@@ -1,4 +1,4 @@
-# R1 DEV06 高权 MCP helper 边界
+# 高权限 MCP helper 边界
 
 ## R2 工作目录与高权模式
 
@@ -6,7 +6,7 @@
 
 v2 只接收一帧 REQUEST。子端随后由专用线程独占 stdin，等待控制管道关闭以回收进程。RESULT 属于单次 Protobuf 回执。现有回收和授权探测仍用于原有三个任务族。
 
-Task 20 高权下载使用同一 APK 中独立的 v3 只读入口。设备必须授权主共享存储下的普通子目录，并允许 App 和所选 UID 读取、验证各自的目录 fd 和挂载标识。App 始终持有已授权根目录的 fd。helper 从文件系统根逐段禁止跟随符号链接，核对已授权根目录的设备号、inode 和挂载 ID。挂载视图不同、无法读取 `/proc/self/fdinfo`、目标是共享根或 `Android` 子树时拒绝。应用专用目录仅由普通应用 UID 后端使用。
+Task 20 高权限下载使用同一 APK 中独立的 v3 只读入口。设备必须授权主共享存储下的普通子目录，并允许 App 和所选 UID 读取、验证各自的目录 fd 和挂载标识。App 始终持有已授权根目录的 fd。helper 从文件系统根逐段打开目录并拒绝符号链接，核对已授权根目录的设备号、inode 和挂载 ID。挂载视图不同、无法读取 `/proc/self/fdinfo`、目标是共享根或 `Android` 子树时拒绝。应用专用目录的 Task 20 下载需使用普通应用模式，v4 变更可按设备实际权限使用该目录。
 
 固定启动参数选择 v3 后，helper 先建立隔离会话，回报 nonce、PID、启动时间及 UID/eUID。父端验证 v3 和所选 UID 后才发送本地目录身份和一个相对文件名。协议只允许报告大小、最多 64 KiB 的数据块、明确的 EOF 及固定类别的失败。客户端收到的 SHA-256 由父端对已交付内容计算。每帧交付前均复核本地授权及已观测的高权许可。Shizuku 服务外部撤权依赖 Binder 死亡通知或 500 ms 周期的权限检查，检测前正在传送的数据无法收回。发送最终成功帧前，父端用该次会话保留的同代许可对原 Binder 发起或等待在途的真实权限查询，最多 1.5 秒。失效或超时返回失败。Root 模式依据 App 的本地授权代次与已验证的 helper UID。389 使用独立的 v4 变更通道实现 Task 18 写入、Task 20 上传和 Task 19 删除。
 
@@ -21,7 +21,9 @@ v4 使用父进程持有的路径租约、空间预留和私有恢复日志。�
 | 暂存与配额 | 暂存文件实际运行在所选 UID 下，登记、容量配额及与传统文件管理的互斥须由父端统一持有。进程异常退出后，清理必须用已记录的文件身份核对，并在能访问目标的 UID 下执行。 |
 | 流及回收 | 版本化通道需要有界分块、唯一的控制帧读取者、进度期限与背压。模拟器可以验证掐断控制管道、裁剪权限和旧代次回执的行为。真正的 su 及 Shizuku Binder 撤权、专用暂存目录权限与 SELinux 仍需对应后端验证。 |
 
-DEV06 提供独立的 launcher/授权/清理组件，暂不接入 AgentRuntime、Dashboard 能力展示或旧命令处理器。
+## 运行时接线与后端选择
+
+`AgentRuntime` 为 Task 15–17 的 v2 helper、Task 20 的 v3 下载和 Task 18–20 的 v4 变更装配 launcher、授权和清理组件。传统终端和 Web 文件管理沿用各自的后端。[运行时说明](R1_RUNTIME.md)
 
 - `McpHelperLaunchers.select(context, rootMode)` 的普通模式分支只构造 `ApplicationHelperLauncher`，不会访问 RootShell、su 或 Shizuku。
 - 高权模式通过 RootShell 进程授权和同一 `ShellBackendPolicy` 固定选择后端。Shizuku 服务存在时先选择 Shizuku；待授权、拒绝、失效或服务死亡都返回明确的能力错误，不回退到 su/普通模式。
@@ -69,7 +71,7 @@ FullRoot 用户若主动逃逸 session、停止或恶意杀死 helper，平台�
 - `HelperProcessLease.beforeRequest()` 默认空实现；高权实现用于首次 REQUEST 写入前的实时授权复核。
 - 清理票增加 retained/retry 状态，仅在可信退出或身份收敛后释放高权资源。
 
-## 验证范围
+## DEV06 验证记录
 
 新增纯 JVM 注入测试覆盖：普通模式不探测、Shizuku pending/撤权不回退、实时 RPC/单在途/超时/迟到 grant、服务与启用 epoch、RootOff 慢清理期间 RootOn、新旧 su failure、坏 UID 不发 payload、三路 getter 一次/部分失败、取消后迟返回、池满 BUSY/unknown 保票/恢复收敛，以及精确 nonce/UID/startTicks/session 的探针核验。
 
@@ -81,4 +83,4 @@ FullRoot 用户若主动逃逸 session、停止或恶意杀死 helper，平台�
 
 收紧 CLEAN 的证明范围后，独立编译两个受影响主源码并运行 lease/维护协调器相关 17 项测试，全部通过（JUnit 0.478s，`app/build/mcp-dev06/junit-proof.log`）。新增回归用状态读取门闩验证：没有 HELLO、尚未出现 marker 的旧 su 保票；Root 已 HELLO 且 CLEAN 但本地 su 仍 alive 时保票；后续本地 su 真实退出才释放。新 Binder 下已接纳 HELLO 的 Shizuku 四张票仍通过实际 READY/CLEAN 回复全部收敛。
 
-Android 薄适配的最终设备记录由主代理维护，覆盖真实 su/SukiSU 授权、Shizuku Manager 撤权 force-stop、服务重启、保存 fd3 的代理/wait 生命周期、UID/session/后代进程回收、APK 可读性及 minSdk 23。构建、统一测试与双审查由主代理执行；本文件不把未执行的设备验证写成已通过。
+后续 R1 的高权限实测见 [R1 实施与验证记录](R1_IMPLEMENTATION.md)。R2 工作目录在隔离模拟器及 Android 17 Root 真机上的结果与待验项目见 [R2 实测记录](R2_WORKSPACE.md)。
