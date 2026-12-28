@@ -35,9 +35,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
-import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.nezhahq.agent.MainActivity
@@ -252,8 +253,14 @@ class AndroidLifecycleRegressionTest {
             .performScrollTo().performTextReplacement("rotation-fixture.invalid")
         compose.onNode(hasText("客户端密钥 (Secret)") and hasSetTextAction())
             .performScrollTo().performTextReplacement("rotation-synthetic-secret")
-        Espresso.closeSoftKeyboard()
-        compose.onNodeWithContentDescription("工具").performClick().assertIsSelected()
+        // Semantics text replacement need not focus an IME. Address this Activity's window
+        // directly instead of asking Espresso to find a focused root across all windows.
+        compose.activityRule.scenario.onActivity { activity ->
+            WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                .hide(WindowInsetsCompat.Type.ime())
+        }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("工具").assertIsDisplayed().performClick().assertIsSelected()
         val before = AtomicReference<MainActivity>()
         val retainedViewModel = viewModel()
         compose.activityRule.scenario.onActivity {
