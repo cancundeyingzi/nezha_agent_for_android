@@ -32,7 +32,12 @@ class AgentService : Service() {
     private val notificationHandler = Handler(Looper.getMainLooper())
     private val notificationSession = ServiceNotificationSession(
         postToMain = { update ->
-            check(notificationHandler.post { update() }) { "The main looper rejected a notification update." }
+            // startForeground still runs immediately. On Android 12+ avoid racing its
+            // deferred publication with multiple notify() calls during a rapid restart.
+            val delayMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 250L else 0L
+            check(notificationHandler.postDelayed({ update() }, delayMs)) {
+                "The main looper rejected a notification update."
+            }
         },
         publish = { statusText ->
             getSystemService(NotificationManager::class.java)
@@ -150,6 +155,7 @@ class AgentService : Service() {
         // Lifecycle callbacks and notification publication run on main. Fence this instance and
         // remove its foreground notification before publishing stopped or starting async teardown.
         notificationSession.close()
+        notificationHandler.removeCallbacksAndMessages(null)
         AgentServiceRunningState.onDestroyed()
         val processor = commandProcessor
         val controller = runtimeController

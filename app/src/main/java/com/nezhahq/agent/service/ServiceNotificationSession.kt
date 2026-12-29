@@ -10,22 +10,32 @@ internal class ServiceNotificationSession(
 ) {
     private val lock = Any()
     private var closed = false
+    private var pendingStatus: String? = null
 
     fun update(text: String) = synchronized(lock) {
         if (closed) return@synchronized
-        attempt("queue") {
-            postToMain {
-                synchronized(lock) {
-                    // A status admitted before onDestroy may still be waiting in the main queue.
-                    if (!closed) attempt("update") { publish(text) }
-                }
-            }
+        // Keep one callback with a fixed deadline even if reconnections keep changing the text.
+        val scheduled = pendingStatus != null
+        pendingStatus = text
+        if (scheduled) return@synchronized
+        try {
+            postToMain(::publishPending)
+        } catch (failure: Throwable) {
+            pendingStatus = null
+            reportLifecycleEvent { onFailure("queue", failure) }
         }
+    }
+
+    private fun publishPending() = synchronized(lock) {
+        val status = pendingStatus ?: return@synchronized
+        pendingStatus = null
+        if (!closed) attempt("update") { publish(status) }
     }
 
     fun close() = synchronized(lock) {
         if (closed) return@synchronized
         closed = true
+        pendingStatus = null
         // Never defer removal to runtime teardown: its successor can already own the shared ID.
         attempt("stopForeground") { stopForeground() }
         // Android may already have detached this Service's foreground record before onDestroy.
