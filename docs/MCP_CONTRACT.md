@@ -89,7 +89,7 @@ Runtime 在 `McpSession` 入口检查实时授权并独立准入，执行前再�
 
 ## 版本上报与面板门槛
 
-AgentRuntime 使用已安装 APK 的 `versionName` 填写真实节点的 `Host.version`。Dashboard v2.6.1 的 `compareSemver/semverParts` 去掉可选的 `v` 前缀和 `-`、`+` 后缀，比较前三段数字。当前 `2.5.0+android.0.11.2` 按 `2.5.0` 判断，高于 MCP 入口门槛 `2.1.0`。
+AgentRuntime 使用已安装 APK 的 `versionName` 填写真实节点的 `Host.version`。Dashboard v2.6.1 的 `compareSemver/semverParts` 去掉可选的 `v` 前缀和 `-`、`+` 后缀，比较前三段数字。当前 `2.5.0+android.0.11.3` 按 `2.5.0` 判断，高于 MCP 入口门槛 `2.1.0`。
 
 ## 固定测试与验证范围
 

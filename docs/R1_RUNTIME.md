@@ -111,7 +111,7 @@ MCP Launcher 按 Runtime 的 `config.rootMode` 选择一次。普通模式不发
 
 UI 模拟器由 `AppContainer` 中独立的 `SimulatorSessionStore` 管理。`requestStop(id)` 同步关准入并请求异步清理，`stopAndAwaitTermination(id)` 才等待会话 Job 和全部已登记原生连接；失败时保留相同对象与 STOPPING 槽。ViewModel 销毁只请求清理，槽的释放不依赖旧 UI scope 存活，也不使用 Service 的 gate。
 
-真实节点直接将已安装 APK 的 `versionName` 写入 `Host.version`。当前值为 `2.5.0+android.0.11.2`，其中 `2.5.0` 对应上游版本，`0.11.2` 对应 Android 客户端版本。模拟节点使用各自生成的版本号。
+真实节点直接将已安装 APK 的 `versionName` 写入 `Host.version`。当前值为 `2.5.0+android.0.11.3`，其中 `2.5.0` 对应上游版本，`0.11.3` 对应 Android 客户端版本。模拟节点使用各自生成的版本号。
 
 ## 验证边界
 

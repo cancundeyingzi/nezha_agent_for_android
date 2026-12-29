@@ -1,6 +1,6 @@
 # R1 构建与测试包
 
-当前 APK 的 `versionName` 为 `2.5.0+android.0.11.2`，`versionCode` 为 `389`。minSdk 为 23，compileSdk 和 targetSdk 为 35。
+当前 APK 的 `versionName` 为 `2.5.0+android.0.11.3`，`versionCode` 为 `390`。minSdk 为 23，compileSdk 和 targetSdk 为 35。
 
 在项目根目录执行（Windows 使用 `gradlew.bat`，Linux/macOS 使用 `./gradlew`）：
 
