@@ -6,6 +6,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.security.auth.x500.X500Principal
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -64,6 +65,24 @@ class TlsCertificateReportTest {
         assertTrue(expiry, GO_UTC_LAYOUT.matches(expiry))
         val parsed = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).parse(expiry.removeSuffix(" UTC"))
         assertEquals(certificate.notAfter.time / 1000, parsed!!.time / 1000)
+    }
+
+    @Test
+    fun escapedIssuerSeparatorsAndMultiValuedAttributesKeepTheCommonName() {
+        fun issuer(dn: String) = commonName(X500Principal(dn).name)
+        assertEquals("Acme, Inc.+CA", issuer("""CN=Acme\, Inc.\+CA,O=Acme"""))
+        assertEquals("Test CA", issuer("OU=Lab+CN=Test CA,C=CN"))
+        assertEquals("例子\\CA", issuer("""CN=例子\\CA,O=Test"""))
+        assertEquals(null, issuer("""O=Test\,CN=Alias,C=CN"""))
+    }
+
+    @Test
+    fun longIssuerCannotSplitTheRecordOrTruncateTheExpiry() {
+        val (issuer, expiry) = formatCertificateReport("a|b\n" + "证".repeat(4000), Date(0)).split("|")
+        assertTrue(issuer.startsWith("a b "))
+        assertTrue(issuer.toByteArray().size <= 8192)
+        assertTrue('\uFFFD' !in issuer)
+        assertEquals("1970-01-01 00:00:00 +0000 UTC", expiry)
     }
 
     private fun fixtureCertificate(): X509Certificate {

@@ -137,6 +137,24 @@ class MetricReporterTest {
         }
     }
 
+    @Test fun networkCallbackInvalidatesBeforeProbingButOrdinaryReconnectKeepsCache() = runBlocking {
+        val reports = Channel<String>(Channel.UNLIMITED)
+        var generation = 0
+        val reporter = MetricReporter(this,
+            collectHost = { Host.getDefaultInstance() }, collectState = { error("not a state stream") },
+            fetchGeoIp = { GeoIP.newBuilder().setCountryCode(generation.toString()).build() },
+            currentGeoIpReporter = { { metadata -> reports.send(metadata.countryCode) } },
+            invalidateGeoIp = { generation++ })
+        withTimeout(5_000) {
+            reporter.reportInitial(this) {}
+            assertEquals("0", reports.receive())
+            reporter.onNetworkAvailable()
+            assertEquals("1", reports.receive())
+            reporter.reportInitial(this) {}
+            assertEquals("1", reports.receive())
+        }
+    }
+
     @Test fun networkReportResolvesTheCurrentChannelAfterItsFetchCompletes() = runBlocking {
         val fetchEntered = CompletableDeferred<Unit>()
         val releaseFetch = CompletableDeferred<Unit>()

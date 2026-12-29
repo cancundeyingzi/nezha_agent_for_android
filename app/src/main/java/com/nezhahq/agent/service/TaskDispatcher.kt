@@ -63,15 +63,19 @@ internal class TaskDispatcher(
         val shortTasks = Channel<Task>(SHORT_TASK_QUEUE_CAPACITY)
         val commands = Channel<Task>(COMMAND_QUEUE_CAPACITY)
         val streamSessions = createStreamSessions(this, results)
-        val workers = List(SHORT_TASK_WORKER_COUNT) {
-            launch {
-                for (task in shortTasks) results.send(executeShortTask(task, capabilities()))
-            }
-        } + List(COMMAND_WORKER_COUNT) {
-            launch {
-                for (task in commands) results.send(executeShortTask(task, capabilities()))
+        val budget = TaskByteBudget()
+        fun worker(queue: Channel<Task>) = launch {
+            for (task in queue) {
+                val result = try {
+                    executeShortTask(task, capabilities())
+                } finally {
+                    budget.release(task)
+                }
+                results.send(result)
             }
         }
+        val workers = List(SHORT_TASK_WORKER_COUNT) { worker(shortTasks) } +
+            List(COMMAND_WORKER_COUNT) { worker(commands) }
         var registration: McpSession? = null
         var previous = capabilities()
         val observation = liveCapabilities?.observeRevocations { updated ->
@@ -112,7 +116,7 @@ internal class TaskDispatcher(
                 },
                 onIdleRestart = { Logger.i("AgentRuntime: 任务流空闲，仅重建任务流") }
             ) { task ->
-                route(task, shortTasks, commands, results, streamSessions, checkNotNull(registration))
+                route(task, shortTasks, commands, results, budget, streamSessions, checkNotNull(registration))
             }
         } finally {
             observation?.close()
@@ -128,6 +132,7 @@ internal class TaskDispatcher(
         shortTasks: SendChannel<Task>,
         commands: SendChannel<Task>,
         results: SendChannel<TaskResult>,
+        budget: TaskByteBudget,
         streamSessions: StreamSessionManager,
         mcp: McpSession
     ) {
@@ -156,9 +161,9 @@ internal class TaskDispatcher(
         if (task.type in TaskTypes.STREAM_TASKS) {
             streamSessions.launch(task)
         } else if (task.type == TaskTypes.COMMAND) {
-            enqueueShortTaskWithBackpressure(task, commands, results, queueName = "command")
+            enqueueShortTaskWithBackpressure(task, commands, results, budget, queueName = "command")
         } else {
-            enqueueShortTaskWithBackpressure(task, shortTasks, results)
+            enqueueShortTaskWithBackpressure(task, shortTasks, results, budget)
         }
     }
 

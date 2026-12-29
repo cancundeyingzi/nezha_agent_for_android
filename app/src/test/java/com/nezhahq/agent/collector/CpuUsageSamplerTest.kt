@@ -40,6 +40,21 @@ class CpuUsageSamplerTest {
     }
 
     @Test
+    fun `invalid optional counter cannot reset the baseline or replay interrupt time`() {
+        sampler.sample("cpu 100 0 100 800 0 9000 0 0")
+        assertEquals(50.0, sampler.sample("cpu 150 0 100 850 0 9000 0 0"), 0.001)
+        assertEquals(50.0, sampler.sample("cpu 200 0 100 900 0 broken 0 0"), 0.001)
+        assertEquals(50.0, sampler.sample("cpu 250 0 100 950 0"), 0.001)
+        assertEquals(50.0, sampler.sample("cpu 300 0 100 1000 0 9000 0 0"), 0.001)
+    }
+
+    @Test
+    fun `short cpu layouts can omit trailing counters`() {
+        sampler.sample("cpu 100 0 100 800")
+        assertEquals(25.0, sampler.sample("cpu 125 0 100 875"), 0.001)
+    }
+
+    @Test
     fun `persistent read failure eventually clears stale usage`() {
         sampler.sample("cpu 100 0 100 800 0 0 0 0")
         sampler.sample("cpu 150 0 150 850 0 0 0 0")

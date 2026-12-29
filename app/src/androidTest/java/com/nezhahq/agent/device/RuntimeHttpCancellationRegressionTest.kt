@@ -1,6 +1,7 @@
 package com.nezhahq.agent.device
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.nezhahq.agent.BuildConfig
 import com.nezhahq.agent.collector.GpuCollector
 import com.nezhahq.agent.collector.GpuHardwareInfoCache
 import com.nezhahq.agent.core.model.AgentConfig
@@ -110,11 +111,16 @@ class RuntimeHttpCancellationRegressionTest {
             val firstHost = connection.firstHost.await()
             @Suppress("DEPRECATION")
             val installedVersion = deviceApplication.packageManager.getPackageInfo(deviceApplication.packageName, 0).versionName
-            assertEquals("2.5.0+android.0.11.1", installedVersion)
+            assertEquals(BuildConfig.VERSION_NAME, installedVersion)
             assertEquals(installedVersion, firstHost.version)
             assertEquals(0, firstHost.gpuCount)
             assertFalse(geoStopped.isCompleted)
             assertEquals(1, connection.connects)
+            val opening = withTimeout(3_000) { connection.firstTaskFrame.await() }
+            assertEquals(TaskTypes.KEEPALIVE, opening.type)
+            assertEquals(0L, opening.id)
+            assertTrue(opening.successful)
+            assertEquals("", opening.data)
             // The real request is waiting for response headers. The normal request deadline is 15 s.
             withTimeout(3_000) { runtime.stop(); peerClosed.await(); geoStopped.await() }
             assertTrue(connection.closed)
@@ -140,6 +146,7 @@ class RuntimeHttpCancellationRegressionTest {
         var disconnects = 0
         var closed = false
         val firstHost = CompletableDeferred<Nezha.Host>()
+        val firstTaskFrame = CompletableDeferred<Nezha.TaskResult>()
         override val transportMode = GrpcTransportMode.PLAINTEXT
         override val stub = NezhaServiceCoroutineStub(object : Channel() {
             override fun authority() = "synthetic-dashboard"
@@ -158,15 +165,18 @@ class RuntimeHttpCancellationRegressionTest {
                 override fun isReady() = !done.get()
                 override fun request(numMessages: Int) {
                     if (method == "RequestTask" && taskSent.compareAndSet(false, true)) {
-                        // A connected Dashboard issues the probe after the first state receipt.
+                        // A buffering proxy only exposes the RPC to the dashboard after DATA.
                         online.invokeOnCompletion {
-                            deliver(Nezha.Task.newBuilder().setId(1).setType(TaskTypes.HTTP_GET).setData(url).build())
+                            firstTaskFrame.invokeOnCompletion {
+                                deliver(Nezha.Task.newBuilder().setId(1).setType(TaskTypes.HTTP_GET).setData(url).build())
+                            }
                         }
                     }
                 }
                 override fun sendMessage(value: ReqT) {
                     message = value
                     if (method == "ReportSystemInfo2") firstHost.complete(value as Nezha.Host)
+                    if (method == "RequestTask") firstTaskFrame.complete(value as Nezha.TaskResult)
                     if (method == "ReportSystemState") deliver(Nezha.Receipt.getDefaultInstance())
                 }
                 override fun halfClose() {

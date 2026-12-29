@@ -19,6 +19,7 @@ import com.nezhahq.agent.executor.TerminalSessionOwner
 import com.nezhahq.agent.executor.TaskExecutor
 import com.nezhahq.agent.grpc.GrpcConnection
 import com.nezhahq.agent.grpc.GrpcConnectionState
+import com.nezhahq.agent.grpc.openTaskStream
 import com.nezhahq.agent.mcp.McpSession
 import com.nezhahq.agent.mcp.McpTaskBackend
 import com.nezhahq.agent.mcp.transfer.TransferSession
@@ -101,6 +102,7 @@ internal class AgentRuntime(
         },
         collectState = { stateCollector.getState(RootShell.isAuthorized()) },
         fetchGeoIp = fetchGeoIp,
+        invalidateGeoIp = GeoIpCollector::invalidateNetwork,
         awaitGpuName = gpuCollector.hardwareInfo::awaitName,
         currentGeoIpReporter = {
             val stub = grpcConnection.stub
@@ -161,7 +163,7 @@ internal class AgentRuntime(
         },
         reportState = { stub, onReceipt -> metricReporter.reportState({ stub.reportSystemState(it) }, onReceipt) },
         dispatchTasks = { stub ->
-            taskDispatcher.run({ stub.requestTask(it) }, createTransfers = { registration ->
+            taskDispatcher.run(stub::openTaskStream, createTransfers = { registration ->
                 TransferSession(registration, { stub.withMaxInboundMessageSize(1024 * 1024 + 8).iOStream(it) },
                     bind = { upload -> bindWorkspace(if (upload) RemoteCapability.MCP_WRITE else RemoteCapability.FILE_MANAGER,
                         taskDispatcher.capabilities()) },

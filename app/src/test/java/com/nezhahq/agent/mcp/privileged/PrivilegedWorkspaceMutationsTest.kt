@@ -112,6 +112,7 @@ class PrivilegedWorkspaceMutationsTest {
             assertEquals("capability_unavailable", error?.message)
             assertEquals(0, launcher.sent.size())
             assertTrue(launcher.closed)
+            launcher.diagnostic.awaitRead()
         }
     }
 
@@ -294,6 +295,7 @@ class PrivilegedWorkspaceMutationsTest {
     private class Launcher(override val backend: HelperBackend = HelperBackend.ROOT,
                            val reply: HelperProtocol.Writer.() -> Unit = {}) : HelperLauncher {
         val sent = ByteArrayOutputStream()
+        val diagnostic = TestHelperStderr()
         var identity: (HelperProtocol.Hello) -> HelperProtocol.Hello = { it }
         var acceptPin = true
         var verifyLocation: () -> Unit = {}
@@ -329,7 +331,7 @@ class PrivilegedWorkspaceMutationsTest {
                 override val backend = this@Launcher.backend
                 override val expectedUid = uid
                 override val stdout = ByteArrayInputStream(bytes.toByteArray())
-                override val stderr = ByteArrayInputStream(ByteArray(0))
+                override val stderr = diagnostic
                 override val stdin = sent
                 private var checks = 0
                 override fun beforeRequest() {

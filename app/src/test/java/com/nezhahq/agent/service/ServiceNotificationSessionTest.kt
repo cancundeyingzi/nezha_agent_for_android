@@ -9,6 +9,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ServiceNotificationSessionTest {
+    @Test fun reconnectBurstsPublishOnlyTheLatestStatusAndCloseDropsTheNextBurst() {
+        val main = MainQueue()
+        val published = mutableListOf<String>()
+        val session = ServiceNotificationSession(main::post,
+            publish = { published += it }, stopForeground = {}, cancelNotification = {},
+            onFailure = { _, failure -> throw AssertionError(failure) })
+        repeat(100) { session.update("retry $it") }
+        session.update("connected")
+        assertEquals(1, main.size)
+        main.drain()
+        assertEquals(listOf("connected"), published)
+
+        session.update("connecting")
+        session.update("retry")
+        assertEquals(1, main.size)
+        session.close()
+        main.drain()
+        assertEquals(listOf("connected"), published)
+    }
+
     @Test fun aQueuedOldUpdateIsDroppedAndUpdatesAfterCloseAreNotQueued() {
         val main = MainQueue()
         val events = mutableListOf<String>()

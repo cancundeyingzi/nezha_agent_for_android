@@ -77,6 +77,20 @@ class TaskExecutorTest {
     }
 
     @Test
+    fun binaryUpgradeRequestsStayUnsupportedEvenWithShellAccess() = runBlocking {
+        assertEquals(21L, TaskTypes.UPGRADE_FROM_DASHBOARD)
+        for (type in listOf(TaskTypes.UPGRADE, TaskTypes.UPGRADE_FROM_DASHBOARD)) {
+            val task = Task.newBuilder().setId(91).setType(type).setData("private payload").build()
+            val result = TaskExecutor.executeTask(task, RemoteCapabilities(shellEnabled = true))
+            assertEquals(91L, result.id)
+            assertEquals(type, result.type)
+            assertFalse(result.successful)
+            assertEquals(TaskTypes.unsupportedMessage(type), result.data)
+            assertFalse(type in TaskTypes.STREAM_TASKS)
+        }
+    }
+
+    @Test
     fun remoteConfigMutationReturnsExplicitFailure() = runBlocking {
         val task = Task.newBuilder().setId(18L).setType(TaskTypes.APPLY_CONFIG).build()
 

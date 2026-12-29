@@ -16,7 +16,13 @@ import java.util.TimeZone
  */
 internal fun tlsCertificateReport(certificate: X509Certificate): String {
     val issuer = certificate.issuerX500Principal.name
-    return "${commonName(issuer) ?: issuer}|${goUtcTimestamp(certificate.notAfter)}"
+    return formatCertificateReport(commonName(issuer) ?: issuer, certificate.notAfter)
+}
+
+internal fun formatCertificateReport(issuer: String, expires: Date): String {
+    // Bound the issuer only. Truncating the whole field would also truncate the expiry.
+    val safeIssuer = issuer.replace('|', ' ').replace('\r', ' ').replace('\n', ' ')
+    return truncateUtf8(safeIssuer, 8 * 1024).toString(Charsets.UTF_8) + "|" + goUtcTimestamp(expires)
 }
 
 /**
@@ -31,10 +37,25 @@ internal fun goUtcTimestamp(instant: Date): String {
     return "${format.format(instant)} +0000 UTC"
 }
 
-/** The CN attribute of an X.500 distinguished name such as `CN=R3,O=Let's Encrypt,C=US`. */
-private fun commonName(distinguishedName: String): String? =
-    distinguishedName.split(",")
-        .map { it.trim() }
-        .firstOrNull { it.startsWith("CN=", ignoreCase = true) }
-        ?.substringAfter("=")
-        ?.trim()
+/** X500Principal.name is RFC 2253. Only unescaped commas and plus signs end an attribute. */
+internal fun commonName(distinguishedName: String): String? {
+    var index = 0
+    while (index < distinguishedName.length) {
+        val isCn = distinguishedName.startsWith("CN=", index, ignoreCase = true)
+        val value = if (isCn) StringBuilder() else null
+        if (isCn) index += 3
+        while (index < distinguishedName.length) {
+            val ch = distinguishedName[index++]
+            if (ch == ',' || ch == '+') break
+            val next = distinguishedName.getOrNull(index)
+            if (ch == '\\' && next != null && next in ",+\"\\<>;=# ") {
+                value?.append(next)
+                index++
+            } else {
+                value?.append(ch)
+            }
+        }
+        if (value != null) return value.toString()
+    }
+    return null
+}

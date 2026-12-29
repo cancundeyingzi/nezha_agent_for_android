@@ -19,6 +19,20 @@ internal data class NetworkSample(
     val txBytesPerSecond: Long
 )
 
+/** A missing transport must not make its entire history look new when it reappears. */
+internal fun networkStatsCounters(
+    networkTypes: IntArray,
+    query: (Int) -> TrafficSnapshot?
+): TrafficCounters? {
+    val counters = mutableMapOf<String, InterfaceTraffic>()
+    for (networkType in networkTypes) {
+        val bucket = query(networkType) ?: continue
+        if (bucket.rxBytes < 0L || bucket.txBytes < 0L) continue
+        counters[networkType.toString()] = InterfaceTraffic(bucket.rxBytes, bucket.txBytes)
+    }
+    return interfaceTrafficCounters(counters)
+}
+
 /** Keeps a working counter source selected and tolerates brief read failures before switching. */
 internal class TrafficSourceSelector(
     private val toleratedFailures: Int = DEFAULT_TOLERATED_FAILURES
@@ -30,7 +44,7 @@ internal class TrafficSourceSelector(
         require(toleratedFailures >= 0)
     }
 
-    fun read(
+    inline fun read(
         candidates: List<TrafficSource>,
         reader: (TrafficSource) -> TrafficCounters?
     ): TrafficReading? {
@@ -154,9 +168,10 @@ private fun TrafficCounters.deltaFrom(previous: TrafficCounters): TrafficSnapsho
     val currentInterfaces = interfaces
     val previousInterfaces = previous.interfaces
     if (currentInterfaces == null && previousInterfaces == null) {
-        val rx = total.rxBytes - previous.total.rxBytes
-        val tx = total.txBytes - previous.total.txBytes
-        return if (rx >= 0L && tx >= 0L) TrafficSnapshot(rx, tx) else TrafficSnapshot(0L, 0L)
+        return TrafficSnapshot(
+            counterDelta(total.rxBytes, previous.total.rxBytes),
+            counterDelta(total.txBytes, previous.total.txBytes)
+        )
     }
     if (currentInterfaces == null || previousInterfaces == null) return TrafficSnapshot(0L, 0L)
 

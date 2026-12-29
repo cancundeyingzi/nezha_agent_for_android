@@ -10,9 +10,6 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -21,7 +18,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -469,8 +469,6 @@ fun ConfigScreenContent(
         }
 
         // ── 日志实时预览窗 ──
-        val logs by Logger.logs.collectAsState()
-
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -520,33 +518,40 @@ fun ConfigScreenContent(
                     )
                     .padding(LgConsolePadding)
             ) {
-                // 使用 LazyColumn 局部刷新日志列表，避免全量字符串拼接和全量重绘。
-                val lazyListState = rememberLazyListState()
-                // 滚动到底不能只看 size：Logger 去重命中时只改最后一条的文本、size 不变，
-                // 以 size 为 key 便不会滚到底。改为对“最后一条日志”敏感——LogEntry 是 data class，
-                // 无论新增（新 id）还是去重更新（同 id、文本追加 ×N），lastOrNull() 都会不相等而重触发。
-                val lastEntry = logs.lastOrNull()
-                LaunchedEffect(lastEntry) {
-                    if (logs.isNotEmpty()) {
-                        lazyListState.animateScrollToItem(logs.lastIndex)
-                    }
-                }
-                LazyColumn(
-                    state = lazyListState,
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    // 以 LogEntry.id 作为稳定且唯一的 key：缓冲区满后 removeAt(0) 让下标整体前移时，
-                    // 各条 id 不变，Compose 才能识别“同一条只是位置移动”，避免整列全量重绘。
-                    items(
-                        items = logs,
-                        key = { it.id }
-                    ) { entry ->
+                ConsoleLogLines()
+            }
+        }
+
+        // 底部留白：为浮动 Pill 导航栏 + 系统导航栏留出足够滚动空间
+        Spacer(modifier = Modifier.height(100.dp))
+    }
+}
+
+@Composable
+private fun ConsoleLogLines() {
+    var visible by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    // 保留固定高度和滚动目标，离屏时不订阅日志，也不创建日志行。
+    Box(
+        Modifier.fillMaxSize()
+            .testTag("agent-log-viewport")
+            .onGloballyPositioned { visible = !it.boundsInWindow().isEmpty }
+    ) {
+        if (visible) {
+            val logs by Logger.logs.collectAsState()
+            // Logger 限制为 200 条。普通 Column 不复用已停用的惰性列表节点，
+            // 缓冲区淘汰首项时仍按 id 保留其余行。反向滚动的 0 始终对应最底部。
+            LaunchedEffect(logs.lastOrNull()) {
+                if (scroll.value != 0) scroll.scrollTo(0)
+            }
+            Column(Modifier.fillMaxSize().verticalScroll(scroll, reverseScrolling = true)) {
+                logs.forEach { entry ->
+                    key(entry.id) {
                         Text(
                             text = entry.text,
                             color = LgCyan400.copy(alpha = 0.8f),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
-                            // 单条日志不换行截断，保持终端风格
                             maxLines = 3,
                             modifier = Modifier.padding(vertical = 1.dp)
                         )
@@ -554,9 +559,6 @@ fun ConfigScreenContent(
                 }
             }
         }
-
-        // 底部留白：为浮动 Pill 导航栏 + 系统导航栏留出足够滚动空间
-        Spacer(modifier = Modifier.height(100.dp))
     }
 }
 

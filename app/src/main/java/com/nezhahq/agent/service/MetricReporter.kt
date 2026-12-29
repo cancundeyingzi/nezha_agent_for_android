@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.produceIn
@@ -35,7 +36,8 @@ internal class MetricReporter(
     private val handshakeTimeoutMillis: Long = DashboardSessionWatchdog.HANDSHAKE_TIMEOUT_MS,
     private val geoIpFetchTimeoutMillis: Long = 10_000,
     private val geoIpRetryDelayMillis: Long = 30_000,
-    private val awaitGpuName: (suspend () -> String)? = null
+    private val awaitGpuName: (suspend () -> String)? = null,
+    private val invalidateGeoIp: () -> Unit = {}
 ) {
     private val geoIpReportJob = AtomicReference<Job?>(null)
 
@@ -89,7 +91,9 @@ internal class MetricReporter(
     }
 
     fun onNetworkAvailable() {
-        Logger.i("Network dynamically available, polling full GeoIP metadata...")
+        if (!runtimeScope.isActive) return
+        invalidateGeoIp()
+        Logger.i("Network changed, refreshing GeoIP metadata...")
         requestGeoIpReport()
     }
 
@@ -108,6 +112,7 @@ internal class MetricReporter(
                 val geoIp = DashboardSessionWatchdog.callWithin(geoIpFetchTimeoutMillis, "FetchGeoIP") {
                     fetchGeoIp()
                 }
+                currentCoroutineContext().ensureActive()
                 // Resolve after fetching: a reconnect may have replaced the channel meanwhile.
                 val report = currentGeoIpReporter()
                 if (geoIp != null && report != null) {

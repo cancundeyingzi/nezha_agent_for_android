@@ -12,8 +12,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -119,6 +121,74 @@ class ConnectionSupervisorTest {
         assertEquals(0, connection.disconnects)
         assertEquals(1, connection.connects)
         assertEquals(listOf(GrpcConnectionState.CONNECTING), states)
+    }
+
+    @Test fun cancelledHandshakeWhileRuntimeIsActiveUsesReconnectBackoff() = runBlocking {
+        val connection = RuntimeTestConnection().apply { connect() }
+        val ceilings = mutableListOf<Long>()
+        val retried = CompletableDeferred<Unit>()
+        val supervisor = ConnectionSupervisor(connection, { _, _ -> },
+            reportInitial = {
+                if (connection.connects == 1) throw CancellationException("handshake cancelled locally")
+                retried.complete(Unit)
+                awaitCancellation()
+            },
+            reportState = { _, _ -> error("handshake has not completed") },
+            dispatchTasks = { error("handshake has not completed") },
+            reconnectBackoff = ReconnectBackoffPolicy(jitter = BackoffJitter { ceilings += it; 0 }))
+        val running = launch { supervisor.run() }
+        try {
+            withTimeout(5_000) { retried.await() }
+            assertEquals(listOf(5_000L), ceilings)
+            assertEquals(1, connection.disconnects)
+        } finally { withTimeout(5_000) { running.cancelAndJoin() } }
+    }
+
+    @Test fun eitherStreamEndingAloneStopsItsPeerBeforeReconnecting() = runBlocking {
+        for (endTasks in listOf(true, false)) for (cancelled in listOf(true, false)) {
+            val connection = RuntimeTestConnection().apply { connect() }
+            val peerStarted = CompletableDeferred<Unit>()
+            val peerStopped = CompletableDeferred<Unit>()
+            val retried = CompletableDeferred<Boolean>()
+            suspend fun stream(shouldEnd: Boolean) {
+                if (!shouldEnd) {
+                    peerStarted.complete(Unit)
+                    try { awaitCancellation() } finally { peerStopped.complete(Unit) }
+                }
+                peerStarted.await()
+                if (cancelled) throw CancellationException("stream cancelled locally")
+            }
+            val supervisor = ConnectionSupervisor(connection, { _, _ -> },
+                reportInitial = {
+                    if (connection.connects > 1) {
+                        retried.complete(peerStopped.isCompleted)
+                        awaitCancellation()
+                    }
+                },
+                reportState = { _, onReceipt -> onReceipt(); stream(!endTasks) },
+                dispatchTasks = { stream(endTasks) },
+                reconnectBackoff = ReconnectBackoffPolicy(jitter = BackoffJitter { 0 }))
+            val running = launch { supervisor.run() }
+            try {
+                assertTrue(withTimeout(5_000) { retried.await() })
+                assertEquals(2, connection.connects)
+                assertEquals(listOf(true), connection.preservedStates)
+            } finally { withTimeout(5_000) { running.cancelAndJoin() } }
+        }
+    }
+
+    @Test fun shutdownDuringZeroDelayBackoffDoesNotCreateANewChannel() = runBlocking {
+        val connection = RuntimeTestConnection().apply { connect() }
+        lateinit var running: Job
+        val supervisor = ConnectionSupervisor(connection, { _, _ -> },
+            reportInitial = { throw IOException("handshake failed") },
+            reportState = { _, _ -> error("handshake has not completed") },
+            dispatchTasks = { error("handshake has not completed") },
+            reconnectBackoff = ReconnectBackoffPolicy(jitter = BackoffJitter { running.cancel(); 0 }))
+        running = launch(start = CoroutineStart.LAZY) { supervisor.run() }
+        withTimeout(5_000) { running.join() }
+        assertEquals(1, connection.disconnects)
+        assertEquals(1, connection.connects)
     }
 
     @Test fun geoIpTimeoutAndFailuresNeverPreventOnlineOrRestartTheHealthyStreams() = runBlocking {

@@ -28,6 +28,48 @@ class NetworkSpeedSamplerTest {
     }
 
     @Test
+    fun `total counter rollback preserves the other direction`() {
+        val sampler = NetworkSpeedSampler()
+        sampler.sample(reading(100L, 200L, TrafficSource.TOTAL_TRAFFIC_STATS), 0L)
+
+        val rxReset = sampler.sample(reading(5L, 220L, TrafficSource.TOTAL_TRAFFIC_STATS), 1_000L)
+        val txReset = sampler.sample(reading(15L, 8L, TrafficSource.TOTAL_TRAFFIC_STATS), 2_000L)
+
+        assertEquals(NetworkSample(TrafficSnapshot(100L, 220L), 0L, 20L), rxReset)
+        assertEquals(NetworkSample(TrafficSnapshot(110L, 220L), 10L, 0L), txReset)
+    }
+
+    @Test
+    fun `recovering network stats bucket does not replay historical traffic`() {
+        val sampler = NetworkSpeedSampler()
+        fun sample(atMs: Long, wifi: TrafficSnapshot, mobile: TrafficSnapshot?): NetworkSample {
+            val counters = networkStatsCounters(intArrayOf(1, 0)) { if (it == 1) wifi else mobile }
+            return sampler.sample(TrafficReading(checkNotNull(counters), TrafficSource.NETWORK_STATS), atMs)
+        }
+
+        sample(0L, TrafficSnapshot(100L, 200L), TrafficSnapshot(10_000L, 20_000L))
+        val missing = sample(1_000L, TrafficSnapshot(120L, 240L), null)
+        val restored = sample(2_000L, TrafficSnapshot(140L, 280L), TrafficSnapshot(10_300L, 20_500L))
+        val next = sample(3_000L, TrafficSnapshot(160L, 320L), TrafficSnapshot(10_310L, 20_530L))
+
+        assertEquals(NetworkSample(TrafficSnapshot(10_120L, 20_240L), 20L, 40L), missing)
+        assertEquals(NetworkSample(TrafficSnapshot(10_140L, 20_280L), 20L, 40L), restored)
+        assertEquals(NetworkSample(TrafficSnapshot(10_170L, 20_350L), 30L, 70L), next)
+    }
+
+    @Test
+    fun `network stats invalid buckets and overflow do not produce zero snapshots`() {
+        val types = intArrayOf(1, 0)
+        assertNull(networkStatsCounters(types) { null })
+        assertNull(networkStatsCounters(types) { TrafficSnapshot(-1L, 100L) })
+        assertNull(networkStatsCounters(types) { TrafficSnapshot(Long.MAX_VALUE, 1L) })
+        assertEquals(
+            TrafficSnapshot(0L, 0L),
+            networkStatsCounters(types) { TrafficSnapshot(0L, 0L) }?.total
+        )
+    }
+
+    @Test
     fun `interface changes preserve traffic from continuously observed counters`() {
         val sampler = NetworkSpeedSampler()
         sampler.sample(interfaces("wlan0" to InterfaceTraffic(100L, 200L)), 1_000L)

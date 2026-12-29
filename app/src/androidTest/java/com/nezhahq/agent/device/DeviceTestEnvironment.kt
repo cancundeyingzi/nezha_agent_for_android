@@ -32,6 +32,7 @@ import com.nezhahq.agent.service.RuntimeNetworkRegistrar
 import com.nezhahq.agent.service.RuntimeNetworkRegistration
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -132,6 +133,8 @@ internal class DeviceRuntimeFixture(private val context: Context) : AgentService
     val starts = AtomicInteger()
     val stops = AtomicInteger()
     val liveRuntimes = AtomicInteger()
+    @Volatile var latestRuntime: WeakReference<AgentRuntime>? = null
+        private set
     val registrations = AtomicInteger()
     val unregistrations = AtomicInteger()
     val networkCallbacks = AtomicInteger()
@@ -196,6 +199,7 @@ internal class DeviceRuntimeFixture(private val context: Context) : AgentService
             },
             fetchGeoIp = { geoIpFetches.incrementAndGet(); null }
         )
+        latestRuntime = WeakReference(runtime)
         return object : AgentRuntimeHandle {
             private val stopped = AtomicBoolean()
             override suspend fun start() {

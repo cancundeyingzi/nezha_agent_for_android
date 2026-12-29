@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 
 internal fun interface RuntimeNetworkRegistration : AutoCloseable {
     override fun close()
@@ -20,13 +21,22 @@ internal class AndroidRuntimeNetworkRegistrar(context: Context) : RuntimeNetwork
             as ConnectivityManager
 
     override fun register(onNetworkAvailable: () -> Unit): RuntimeNetworkRegistration {
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = onNetworkAvailable()
+
+            override fun onLost(network: Network) {
+                // On API 23 the replacement (e.g. cellular) can already be available.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) onNetworkAvailable()
+            }
         }
-        connectivityManager.registerNetworkCallback(request, callback)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            connectivityManager.registerDefaultNetworkCallback(callback)
+        } else {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            connectivityManager.registerNetworkCallback(request, callback)
+        }
         return IdempotentNetworkRegistration {
             connectivityManager.unregisterNetworkCallback(callback)
         }

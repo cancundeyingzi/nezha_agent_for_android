@@ -8,8 +8,11 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
+import android.os.Bundle
+import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -17,10 +20,13 @@ import android.view.ViewTreeObserver
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -29,9 +35,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
-import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.nezhahq.agent.MainActivity
@@ -41,6 +48,8 @@ import com.nezhahq.agent.grpc.GrpcConnectionState
 import com.nezhahq.agent.service.AgentService
 import com.nezhahq.agent.service.AgentServiceRunningState
 import com.nezhahq.agent.service.AgentStopPhase
+import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
@@ -128,21 +137,113 @@ class AndroidLifecycleRegressionTest {
         awaitAgentNotificationRemoval()
     }
 
+    @Test fun repeatedServiceCyclesReleaseChannelsCallbacksAndNotifications() {
+        val pid = Process.myPid()
+        val starts = fixture.starts.get()
+        val stops = fixture.stops.get()
+        // Exercise the real console as the rolling buffer discards old entries.
+        val viewport = hasTestTag("agent-log-viewport")
+        compose.onNode(viewport, useUnmergedTree = true).performScrollTo()
+        val console = compose.onNode(hasScrollAction() and hasAnyAncestor(viewport), useUnmergedTree = true)
+        console.assertIsDisplayed()
+        val runtimes = mutableListOf<WeakReference<*>>()
+        reportResources("baseline", 0)
+        for (cycle in 1..60) {
+            val connections = fixture.acceptedConnections.get()
+            val registrations = fixture.registrations.get()
+            AgentService.startOrReload(application)
+            awaitCondition("cycle $cycle opened a channel and registered a network listener") {
+                fixture.starts.get() == starts + cycle &&
+                    fixture.acceptedConnections.get() > connections &&
+                    fixture.registrations.get() > registrations
+            }
+            assertEquals(1, fixture.liveRuntimes.get())
+            runtimes += checkNotNull(fixture.latestRuntime)
+            if (cycle == 1 || cycle % 5 == 0) reportResources("running", cycle)
+
+            stopAndAwaitResources()
+            awaitAgentNotificationRemoval()
+            assertEquals(pid, Process.myPid())
+            awaitCondition("cycle $cycle completed shutdown") {
+                fixture.stops.get() == stops + cycle &&
+                    application.container.connectionState.connectionState.value == GrpcConnectionState.IDLE
+            }
+            reportResources("stopped", cycle)
+            if (cycle % 20 == 0) {
+                // Keep the ordinary stop sample separate from the explicit GC checkpoint.
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                Runtime.getRuntime().gc()
+                reportResources("afterGc", cycle, runtimes.count { it.get() != null })
+            }
+        }
+        console.assertIsDisplayed()
+        val axis = console.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        assertTrue("Expected a scrollable log buffer", axis.maxValue() > 0f)
+    }
+
+    // Assert resource ownership above. Heap size and pooled threads vary by ART and device,
+    // so preserve their trend in the instrumentation log without a brittle absolute limit.
+    private fun reportResources(phase: String, cycle: Int, retained: Int? = null) {
+        val runtime = Runtime.getRuntime()
+        val memory = Debug.MemoryInfo()
+        Debug.getMemoryInfo(memory)
+        val heapKiB = (runtime.totalMemory() - runtime.freeMemory()) / 1024
+        val nativeKiB = Debug.getNativeHeapAllocatedSize() / 1024
+        val threads = File("/proc/self/task").list()?.size ?: -1
+        val descriptors = File("/proc/self/fd").list()
+        val detail = if (phase == "baseline" || retained != null || cycle % 10 == 0) {
+            describeDescriptors(descriptors)
+        } else ""
+        val open = fixture.acceptedConnections.get() - fixture.closedConnections.get()
+        val listeners = fixture.registrations.get() - fixture.unregistrations.get()
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("agentResources",
+                "phase=$phase cycle=$cycle pid=${Process.myPid()} pssKiB=${memory.totalPss} " +
+                    "heapKiB=$heapKiB nativeKiB=$nativeKiB threads=$threads fd=${descriptors?.size ?: -1} " +
+                    "runtimes=${fixture.liveRuntimes.get()} peers=$open listeners=$listeners" +
+                    (retained?.let { " retained=$it" } ?: "") + detail)
+        })
+    }
+
+    private fun describeDescriptors(names: Array<String>?): String {
+        if (names == null) return ""
+        // The directory handle can close between list and readlink. Never log actual targets.
+        val targets = names.mapNotNull { name ->
+            runCatching { Os.readlink("/proc/self/fd/$name") }.getOrNull()
+        }
+        val sockets = targets.count { it.startsWith("socket:") }
+        val pipes = targets.count { it.startsWith("pipe:") }
+        val anonymous = targets.count { it.startsWith("anon_inode:") }
+        return " sockets=$sockets pipes=$pipes anon=$anonymous" +
+            " other=${targets.size - sockets - pipes - anonymous} unreadable=${names.size - targets.size}"
+    }
+
     @Test fun finishingBackgroundActivityLeavesTheForegroundServiceRunningUntilExplicitStop() {
         val starts = fixture.starts.get()
         AgentService.startOrReload(application)
         awaitCondition("runtime started") { fixture.starts.get() == starts + 1 }
         val stopCount = fixture.stops.get()
-        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
-        compose.activityRule.scenario.close()
+        val scenario = compose.activityRule.scenario
+        // Background the real task and observe onStop before finishing the Activity.
+        // A synthetic moveToState(CREATED) sometimes left API 35 in RESUMED.
+        scenario.onActivity { activity ->
+            assertTrue("Android rejected backgrounding the task", activity.moveTaskToBack(true))
+        }
+        awaitCondition("background Activity reached onStop") { scenario.state == Lifecycle.State.CREATED }
+        scenario.close()
+        assertEquals(Lifecycle.State.DESTROYED, scenario.state)
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
         assertTrue(AgentServiceRunningState.canRequestReload())
         assertEquals(1, fixture.liveRuntimes.get())
         assertEquals(stopCount, fixture.stops.get())
         assertTrue(AgentService.requestCapabilityRefreshIfRunning(application))
-        assertTrue(foregroundNotificationPresent())
+        // NotificationManager may publish the foreground notification after the task has stopped.
+        awaitCondition("foreground notification after Activity destruction") { foregroundNotificationPresent() }
+        assertEquals("Unexpected runtime restart", starts + 1, fixture.starts.get())
+        assertEquals(stopCount, fixture.stops.get())
         stopAndAwaitResources()
+        awaitAgentNotificationRemoval()
         assertEquals(stopCount + 1, fixture.stops.get())
     }
 
@@ -152,8 +253,14 @@ class AndroidLifecycleRegressionTest {
             .performScrollTo().performTextReplacement("rotation-fixture.invalid")
         compose.onNode(hasText("客户端密钥 (Secret)") and hasSetTextAction())
             .performScrollTo().performTextReplacement("rotation-synthetic-secret")
-        Espresso.closeSoftKeyboard()
-        compose.onNodeWithContentDescription("工具").performClick().assertIsSelected()
+        // Semantics text replacement need not focus an IME. Address this Activity's window
+        // directly instead of asking Espresso to find a focused root across all windows.
+        compose.activityRule.scenario.onActivity { activity ->
+            WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                .hide(WindowInsetsCompat.Type.ime())
+        }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("工具").assertIsDisplayed().performClick().assertIsSelected()
         val before = AtomicReference<MainActivity>()
         val retainedViewModel = viewModel()
         compose.activityRule.scenario.onActivity {

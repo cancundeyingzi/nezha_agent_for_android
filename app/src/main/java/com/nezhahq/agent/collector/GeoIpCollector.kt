@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -33,8 +34,14 @@ object GeoIpCollector {
     private val ipv6Client = createClient(IpFamily.V6)
 
     private val lookup = GeoIpLookup(fetch = { family ->
-        fetchIp(family, if (family == IpFamily.V4) ipv4Client else ipv6Client)
+        val base = if (family == IpFamily.V4) ipv4Client else ipv6Client
+        // Use a dedicated pool per uncached lookup. Even an active HTTP/2 socket from a
+        // cancelled lookup must not carry requests across a change of default route.
+        val client = base.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+        fetchIp(family, client)
     })
+
+    internal fun invalidateNetwork() = lookup.invalidateNetwork()
 
     suspend fun fetchGeoIP(): GeoIP? = withContext(Dispatchers.IO) {
         lookup.fetch()
@@ -157,7 +164,7 @@ object GeoIpCollector {
         },
         V6("IPv6") {
             override fun matches(address: InetAddress): Boolean = address is Inet6Address
-            override fun looksLike(ip: String): Boolean = ":" in ip
+            override fun looksLike(ip: String): Boolean = ":" in ip && '%' !in ip
         };
 
         abstract fun matches(address: InetAddress): Boolean

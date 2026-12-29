@@ -1,5 +1,6 @@
 package com.nezhahq.agent.service
 
+import com.nezhahq.agent.core.task.TaskTypes
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -26,7 +27,7 @@ class TaskBackpressureTest {
             admission = enqueueShortTaskWithBackpressure(
                 task(id = 2),
                 shortTasks,
-                results
+                results, TaskByteBudget()
             )
         }
 
@@ -56,7 +57,7 @@ class TaskBackpressureTest {
         val admission = enqueueShortTaskWithBackpressure(
             submitted,
             shortTasks,
-            results
+            results, TaskByteBudget()
         )
 
         assertEquals(ShortTaskAdmission.ENQUEUED, admission)
@@ -66,6 +67,34 @@ class TaskBackpressureTest {
         shortTasks.close()
         results.close()
         Unit
+    }
+
+    @Test fun largeCommandsCannotStarveProbesAndFailedAdmissionsReleaseBytes() = runBlocking {
+        val probes = Channel<Task>(1)
+        val commands = Channel<Task>(1)
+        val results = Channel<TaskResult>(3)
+        val command = task(1).toBuilder().setType(TaskTypes.COMMAND).setData("测试").build()
+        val budget = TaskByteBudget(command.serializedSize)
+        val next = command.toBuilder().setId(2).build()
+        commands.send(next)
+        assertEquals(ShortTaskAdmission.REJECTED_QUEUE_FULL,
+            enqueueShortTaskWithBackpressure(command, commands, results, budget))
+        commands.receive()
+        assertEquals(ShortTaskAdmission.ENQUEUED,
+            enqueueShortTaskWithBackpressure(command, commands, results, budget))
+        val active = commands.receive()
+        assertEquals(ShortTaskAdmission.REJECTED_QUEUE_FULL,
+            enqueueShortTaskWithBackpressure(next, commands, results, budget))
+        assertTrue(commands.tryReceive().isFailure)
+        assertEquals(1L, results.receive().id)
+        assertEquals(2L, results.receive().id)
+        assertEquals(ShortTaskAdmission.ENQUEUED,
+            enqueueShortTaskWithBackpressure(task(3), probes, results, budget))
+        budget.release(probes.receive())
+        budget.release(active)
+        assertEquals(ShortTaskAdmission.ENQUEUED,
+            enqueueShortTaskWithBackpressure(next, commands, results, budget))
+        budget.release(commands.receive())
     }
 
     private fun task(id: Long): Task =

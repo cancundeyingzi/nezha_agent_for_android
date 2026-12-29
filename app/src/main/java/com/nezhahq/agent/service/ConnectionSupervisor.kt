@@ -10,14 +10,14 @@ import io.grpc.StatusRuntimeException
 import java.security.cert.CertificateException
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
 
 /** Each attempt owns both streams; only cancellation ends the runtime's reconnect loop. */
@@ -37,7 +37,7 @@ internal class ConnectionSupervisor(
                 val connectionMarked = AtomicBoolean(false)
                 coroutineScope {
                     reportInitial(stub)
-                    launch {
+                    val states = async {
                         reportState(stub) {
                             // A channel opening is not proof of a working session. Only the first
                             // state receipt in this attempt resets its failure schedule.
@@ -47,19 +47,22 @@ internal class ConnectionSupervisor(
                             }
                         }
                     }
-                    launch { dispatchTasks(stub) }
+                    val tasks = async { dispatchTasks(stub) }
+                    // A child cancelled by its own producer does not fail its parent. Observe
+                    // both ends so a live heartbeat cannot mask a dead task stream or vice versa.
+                    select<Unit> {
+                        states.onAwait { error("ReportSystemState ended unexpectedly.") }
+                        tasks.onAwait { error("RequestTask ended unexpectedly.") }
+                    }
                 }
-            } catch (cancellation: CancellationException) {
-                throw cancellation
             } catch (failure: Throwable) {
-                // gRPC can translate coroutine cancellation into StatusException(CANCELLED).
-                // A stopped runtime must not publish reconnecting or begin disconnect/retry work.
+                // An RPC may throw CancellationException while the runtime is still active,
+                // or StatusException(CANCELLED) during shutdown. The owning job decides.
                 currentCoroutineContext().ensureActive()
                 try {
                     handleConnectionFailure(failure)
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
                 } catch (secondary: Throwable) {
+                    currentCoroutineContext().ensureActive()
                     // Even a reporting/disconnect failure must not leave a foreground runtime
                     // silently idle. Keep it on the same bounded backoff schedule.
                     Logger.e("AgentRuntime: 连接失败处理自身异常，仍将继续重连", secondary)
@@ -106,6 +109,8 @@ internal class ConnectionSupervisor(
         }
         connection.disconnect(preserveConnectionState = true)
         delay(reconnectBackoff.nextDelayMillis())
+        // A full-jitter draw of zero skips delay's cancellation check.
+        currentCoroutineContext().ensureActive()
         runCatching { connection.connect() }
             .onFailure { Logger.e("AgentRuntime: gRPC 通道重建失败，将继续重试", it) }
     }

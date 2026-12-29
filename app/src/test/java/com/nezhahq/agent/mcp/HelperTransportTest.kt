@@ -30,6 +30,7 @@ class HelperTransportTest {
             assertEquals(0, launcher.lease!!.sent.size())
             assertEquals(1, launcher.lease!!.closes.get())
             assertEquals(0, launcher.lease!!.identities)
+            launcher.lease!!.stderr.awaitRead()
         }
     }
 
@@ -269,7 +270,7 @@ class HelperTransportTest {
         override val expectedUid = 10213
         val sent = ByteArrayOutputStream()
         override val stdin get() = sent
-        override val stderr = ByteArrayInputStream(ByteArray(0))
+        override val stderr = TestHelperStderr()
         val closes = AtomicInteger()
         var identities = 0
         var cleanupFailure: Exception? = null

@@ -136,7 +136,7 @@ object PermissionChecker {
      * 需要使用 AppOpsManager.checkOpNoThrow 进行检查。
      * 返回 MODE_ALLOWED 表示已授权。
      */
-    private fun checkUsageStatsPermission(context: Context): Boolean {
+    internal fun checkUsageStatsPermission(context: Context): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             appOps.unsafeCheckOpNoThrow(
