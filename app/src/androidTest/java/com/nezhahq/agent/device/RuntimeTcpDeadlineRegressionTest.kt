@@ -212,7 +212,6 @@ class RuntimeTcpDeadlineRegressionTest {
                     if (method == "ReportSystemInfo2") {
                         pending.add(Nezha.Uint64Receipt.getDefaultInstance())
                         drain()
-                        finish(Status.OK)
                     }
                 }
                 @Synchronized override fun cancel(message: String?, cause: Throwable?) = finish(Status.CANCELLED)
@@ -221,6 +220,8 @@ class RuntimeTcpDeadlineRegressionTest {
                     while (!done && demand > 0 && pending.isNotEmpty()) {
                         demand--
                         listener.onMessage(pending.removeFirst() as RespT)
+                        // grpc-kotlin's sender may half-close before the receiver calls request(1).
+                        if (method == "ReportSystemInfo2") finish(Status.OK)
                     }
                 }
                 private fun finish(status: Status) {

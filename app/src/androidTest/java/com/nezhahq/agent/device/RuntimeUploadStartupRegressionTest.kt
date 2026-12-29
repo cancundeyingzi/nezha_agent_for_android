@@ -39,11 +39,29 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import proto.Nezha
+import proto.NezhaServiceGrpc
 import proto.NezhaServiceGrpcKt.NezhaServiceCoroutineStub
 
 @RunWith(AndroidJUnit4::class)
 class RuntimeUploadStartupRegressionTest {
     @get:Rule val evidence = DeviceEvidenceRule()
+
+    @Test fun hostHandshakeDeliversReceiptWhenHalfClosePrecedesDemand() {
+        val connection = UploadConnection(File("unused"), byteArrayOf())
+        val call = connection.stub.channel.newCall(
+            NezhaServiceGrpc.getReportSystemInfo2Method(), CallOptions.DEFAULT
+        )
+        val events = mutableListOf<String>()
+        call.start(object : ClientCall.Listener<Nezha.Uint64Receipt>() {
+            override fun onMessage(message: Nezha.Uint64Receipt) { events.add("receipt") }
+            override fun onClose(status: Status, trailers: Metadata) { events.add(status.code.name) }
+        }, Metadata())
+        call.sendMessage(Nezha.Host.getDefaultInstance())
+        call.halfClose()
+        assertTrue(events.isEmpty())
+        call.request(1)
+        assertEquals(listOf("receipt", "OK"), events)
+    }
 
     @Test fun cleanupFinishesBeforeConnectionAndImmediateRealUploadSurvives() = runBlocking {
         val directory = testDirectory()
@@ -219,13 +237,14 @@ class RuntimeUploadStartupRegressionTest {
                     while (!done && demand > 0 && pending.isNotEmpty()) {
                         demand--
                         listener.onMessage(pending.removeFirst() as RespT)
+                        // grpc-kotlin's sender may half-close before the receiver calls request(1).
+                        if (method == "ReportSystemInfo2") finish(Status.OK)
                     }
                 }
                 @Synchronized override fun halfClose() {
                     if (method == "ReportSystemInfo2") {
                         pending.add(Nezha.Uint64Receipt.getDefaultInstance())
                         drain()
-                        finish(Status.OK)
                     }
                 }
                 @Synchronized override fun cancel(message: String?, cause: Throwable?) = finish(Status.CANCELLED)
